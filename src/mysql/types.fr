@@ -1,0 +1,563 @@
+// MySQL field type mapping, binary protocol parameter encoding, and binary /
+// text resultset row decoding.
+
+use std::sync::Arc;
+
+use crate::{
+    error::{Error, Result},
+    mysql::wire::{BINARY_CHARSET, MySqlColumnDef, read_lenenc_bytes, write_lenenc_bytes},
+    value::{Column, Row, Value},
+};
+
+pub(crate) const MYSQL_TYPE_DECIMAL: u8 = 0x00;
+pub(crate) const MYSQL_TYPE_TINY: u8 = 0x01;
+pub(crate) const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub(crate) const MYSQL_TYPE_LONG: u8 = 0x03;
+pub(crate) const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub(crate) const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub(crate) const MYSQL_TYPE_NULL: u8 = 0x06;
+pub(crate) const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
+pub(crate) const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub(crate) const MYSQL_TYPE_INT24: u8 = 0x09;
+pub(crate) const MYSQL_TYPE_DATE: u8 = 0x0a;
+pub(crate) const MYSQL_TYPE_TIME: u8 = 0x0b;
+pub(crate) const MYSQL_TYPE_DATETIME: u8 = 0x0c;
+pub(crate) const MYSQL_TYPE_YEAR: u8 = 0x0d;
+pub(crate) const MYSQL_TYPE_VARCHAR: u8 = 0x0f;
+pub(crate) const MYSQL_TYPE_BIT: u8 = 0x10;
+pub(crate) const MYSQL_TYPE_JSON: u8 = 0xf5;
+pub(crate) const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
+pub(crate) const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
+pub(crate) const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
+pub(crate) const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
+pub(crate) const MYSQL_TYPE_BLOB: u8 = 0xfc;
+pub(crate) const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
+pub(crate) const MYSQL_TYPE_STRING: u8 = 0xfe;
+
+pub(crate) const FLAG_UNSIGNED: u16 = 0x0020;
+
+pub(crate) fn mysql_type_name(col_type: u8, flags: u16, charset: u16) -> &'static str {
+    let unsigned = (flags & FLAG_UNSIGNED) != 0;
+    match col_type {
+        MYSQL_TYPE_TINY => {
+            if unsigned {
+                "TINYINT UNSIGNED"
+            } else {
+                "TINYINT"
+            }
+        }
+        MYSQL_TYPE_SHORT => {
+            if unsigned {
+                "SMALLINT UNSIGNED"
+            } else {
+                "SMALLINT"
+            }
+        }
+        MYSQL_TYPE_INT24 => "MEDIUMINT",
+        MYSQL_TYPE_LONG => {
+            if unsigned {
+                "INT UNSIGNED"
+            } else {
+                "INT"
+            }
+        }
+        MYSQL_TYPE_LONGLONG => {
+            if unsigned {
+                "BIGINT UNSIGNED"
+            } else {
+                "BIGINT"
+            }
+        }
+        MYSQL_TYPE_FLOAT => "FLOAT",
+        MYSQL_TYPE_DOUBLE => "DOUBLE",
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => "DECIMAL",
+        MYSQL_TYPE_NULL => "NULL",
+        MYSQL_TYPE_DATE => "DATE",
+        MYSQL_TYPE_TIME => "TIME",
+        MYSQL_TYPE_DATETIME => "DATETIME",
+        MYSQL_TYPE_TIMESTAMP => "TIMESTAMP",
+        MYSQL_TYPE_YEAR => "YEAR",
+        MYSQL_TYPE_BIT => "BIT",
+        MYSQL_TYPE_JSON => "JSON",
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
+            if charset == BINARY_CHARSET {
+                "BLOB"
+            } else {
+                "TEXT"
+            }
+        }
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => {
+            if charset == BINARY_CHARSET {
+                "VARBINARY"
+            } else {
+                "VARCHAR"
+            }
+        }
+        MYSQL_TYPE_STRING => {
+            if charset == BINARY_CHARSET {
+                "BINARY"
+            } else {
+                "CHAR"
+            }
+        }
+        _ => "UNKNOWN",
+    }
+}
+
+/// Appends the MySQL binary protocol `NULL-bitmap`, `new-params-bind-flag`,
+/// parameter types, and parameter values to `out` for `COM_STMT_EXECUTE`.
+pub(crate) fn encode_binary_params(out: &mut Vec<u8>, args: &[Value]) {
+    if args.is_empty() {
+        return;
+    }
+    let bitmap_len = (args.len() + 7) / 8;
+    let bitmap_start = out.len();
+    out.resize(bitmap_start + bitmap_len, 0u8);
+
+    for (idx, v) in args.iter().enumerate() {
+        if v.is_null() {
+            out[bitmap_start + (idx / 8)] |= 1u8 << (idx % 8);
+        }
+    }
+    out.push(1u8); // new-params-bind-flag = 1
+
+    // Parameter types (2 bytes each: field_type, unsigned_flag)
+    for v in args.iter() {
+        match v {
+            Value::Null => {
+                out.push(MYSQL_TYPE_NULL);
+                out.push(0x00);
+            }
+            Value::Bool(_) => {
+                out.push(MYSQL_TYPE_TINY);
+                out.push(0x00);
+            }
+            Value::I16(_) => {
+                out.push(MYSQL_TYPE_SHORT);
+                out.push(0x00);
+            }
+            Value::I32(_) => {
+                out.push(MYSQL_TYPE_LONG);
+                out.push(0x00);
+            }
+            Value::I64(_) => {
+                out.push(MYSQL_TYPE_LONGLONG);
+                out.push(0x00);
+            }
+            Value::U64(_) => {
+                out.push(MYSQL_TYPE_LONGLONG);
+                out.push(0x80);
+            }
+            Value::F32(_) => {
+                out.push(MYSQL_TYPE_FLOAT);
+                out.push(0x00);
+            }
+            Value::F64(_) => {
+                out.push(MYSQL_TYPE_DOUBLE);
+                out.push(0x00);
+            }
+            Value::Bytes(_) => {
+                out.push(MYSQL_TYPE_BLOB);
+                out.push(0x00);
+            }
+            Value::Text(_)
+            | Value::Json(_)
+            | Value::Date(_)
+            | Value::Time(_)
+            | Value::DateTime(_)
+            | Value::TimestampTz(_) => {
+                out.push(MYSQL_TYPE_VAR_STRING);
+                out.push(0x00);
+            }
+        }
+    }
+
+    // Parameter values (non-NULL only)
+    for v in args.iter() {
+        match v {
+            Value::Null => {}
+            Value::Bool(b) => out.push(if *b { 1u8 } else { 0u8 }),
+            Value::I16(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Value::I32(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Value::I64(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Value::U64(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Value::F32(f) => out.extend_from_slice(&f.to_le_bytes()),
+            Value::F64(f) => out.extend_from_slice(&f.to_le_bytes()),
+            Value::Bytes(b) => write_lenenc_bytes(out, b.as_slice()),
+            Value::Text(s)
+            | Value::Json(s)
+            | Value::Date(s)
+            | Value::Time(s)
+            | Value::DateTime(s)
+            | Value::TimestampTz(s) => write_lenenc_bytes(out, s.as_bytes()),
+        }
+    }
+}
+
+/// Decodes a MySQL binary protocol resultset row (`COM_STMT_EXECUTE`).
+pub(crate) fn decode_binary_row(
+    payload: &[u8],
+    defs: &[MySqlColumnDef],
+    columns: &Arc<Vec<Column>>,
+) -> Result<Row> {
+    if payload.is_empty() || payload[0] != 0x00 {
+        return Err(Error::protocol("expected MySQL binary row header 0x00"));
+    }
+    let bitmap_len = (defs.len() + 7 + 2) / 8;
+    if 1 + bitmap_len > payload.len() {
+        return Err(Error::protocol("truncated MySQL binary row NULL bitmap"));
+    }
+    let bitmap = &payload[1..1 + bitmap_len];
+    let mut pos = 1 + bitmap_len;
+    let mut values = Vec::with_capacity(defs.len());
+
+    for (idx, def) in defs.iter().enumerate() {
+        let bit_pos = idx + 2;
+        if (bitmap[bit_pos / 8] & (1u8 << (bit_pos % 8))) != 0 {
+            values.push(Value::Null);
+            continue;
+        }
+        let unsigned = (def.flags & FLAG_UNSIGNED) != 0;
+        let val = match def.col_type {
+            MYSQL_TYPE_NULL => Value::Null,
+            MYSQL_TYPE_TINY => {
+                if pos >= payload.len() {
+                    return Err(Error::protocol("truncated TINY column"));
+                }
+                let b = payload[pos];
+                pos += 1;
+                if unsigned {
+                    Value::I16(b as i16)
+                } else {
+                    Value::I16((b as i8) as i16)
+                }
+            }
+            MYSQL_TYPE_SHORT | MYSQL_TYPE_YEAR => {
+                if pos + 2 > payload.len() {
+                    return Err(Error::protocol("truncated SHORT column"));
+                }
+                let raw = [payload[pos], payload[pos + 1]];
+                pos += 2;
+                if unsigned || def.col_type == MYSQL_TYPE_YEAR {
+                    Value::I32(u16::from_le_bytes(raw) as i32)
+                } else {
+                    Value::I16(i16::from_le_bytes(raw))
+                }
+            }
+            MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
+                if pos + 4 > payload.len() {
+                    return Err(Error::protocol("truncated LONG column"));
+                }
+                let raw = [
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                ];
+                pos += 4;
+                if unsigned {
+                    Value::I64(u32::from_le_bytes(raw) as i64)
+                } else {
+                    Value::I32(i32::from_le_bytes(raw))
+                }
+            }
+            MYSQL_TYPE_LONGLONG => {
+                if pos + 8 > payload.len() {
+                    return Err(Error::protocol("truncated LONGLONG column"));
+                }
+                let raw = [
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                    payload[pos + 4],
+                    payload[pos + 5],
+                    payload[pos + 6],
+                    payload[pos + 7],
+                ];
+                pos += 8;
+                if unsigned {
+                    Value::U64(u64::from_le_bytes(raw))
+                } else {
+                    Value::I64(i64::from_le_bytes(raw))
+                }
+            }
+            MYSQL_TYPE_FLOAT => {
+                if pos + 4 > payload.len() {
+                    return Err(Error::protocol("truncated FLOAT column"));
+                }
+                let raw = [
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                ];
+                pos += 4;
+                Value::F32(f32::from_le_bytes(raw))
+            }
+            MYSQL_TYPE_DOUBLE => {
+                if pos + 8 > payload.len() {
+                    return Err(Error::protocol("truncated DOUBLE column"));
+                }
+                let raw = [
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                    payload[pos + 4],
+                    payload[pos + 5],
+                    payload[pos + 6],
+                    payload[pos + 7],
+                ];
+                pos += 8;
+                Value::F64(f64::from_le_bytes(raw))
+            }
+            MYSQL_TYPE_DATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+                decode_binary_datetime(payload, &mut pos, def.col_type)?
+            }
+            MYSQL_TYPE_TIME => decode_binary_time(payload, &mut pos)?,
+            MYSQL_TYPE_JSON => {
+                let bytes = read_lenenc_bytes(payload, &mut pos)?;
+                let s = String::from_utf8_lossy(bytes).into_owned();
+                Value::Json(s)
+            }
+            MYSQL_TYPE_BIT => {
+                let bytes = read_lenenc_bytes(payload, &mut pos)?;
+                Value::Bytes(bytes.to_vec())
+            }
+            MYSQL_TYPE_TINY_BLOB
+            | MYSQL_TYPE_MEDIUM_BLOB
+            | MYSQL_TYPE_LONG_BLOB
+            | MYSQL_TYPE_BLOB => {
+                let bytes = read_lenenc_bytes(payload, &mut pos)?;
+                if def.charset == BINARY_CHARSET {
+                    Value::Bytes(bytes.to_vec())
+                } else {
+                    Value::Text(String::from_utf8_lossy(bytes).into_owned())
+                }
+            }
+            _ => {
+                let bytes = read_lenenc_bytes(payload, &mut pos)?;
+                if def.charset == BINARY_CHARSET
+                    && def.col_type != MYSQL_TYPE_DECIMAL
+                    && def.col_type != MYSQL_TYPE_NEWDECIMAL
+                {
+                    Value::Bytes(bytes.to_vec())
+                } else {
+                    Value::Text(String::from_utf8_lossy(bytes).into_owned())
+                }
+            }
+        };
+        values.push(val);
+    }
+    Ok(Row::new(columns.clone(), values))
+}
+
+fn decode_binary_datetime(payload: &[u8], pos: &mut usize, col_type: u8) -> Result<Value> {
+    if *pos >= payload.len() {
+        return Err(Error::protocol("truncated MySQL binary DATE/DATETIME"));
+    }
+    let len = payload[*pos] as usize;
+    *pos += 1;
+    if *pos + len > payload.len() {
+        return Err(Error::protocol("truncated MySQL binary DATE/DATETIME body"));
+    }
+    let slice = &payload[*pos..*pos + len];
+    *pos += len;
+
+    let (year, month, day) = if len >= 4 {
+        (u16::from_le_bytes([slice[0], slice[1]]), slice[2], slice[3])
+    } else {
+        (0u16, 0u8, 0u8)
+    };
+    if col_type == MYSQL_TYPE_DATE {
+        return Ok(Value::Date(
+            format!(
+            "{:04}-{:02}-{:02}",
+            year, month, day
+        ),
+        ));
+    }
+    let (hour, min, sec) = if len >= 7 {
+        (slice[4], slice[5], slice[6])
+    } else {
+        (0u8, 0u8, 0u8)
+    };
+    let micros = if len >= 11 {
+        u32::from_le_bytes([slice[7], slice[8], slice[9], slice[10]])
+    } else {
+        0u32
+    };
+    let formatted = if micros > 0 {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            year, month, day, hour, min, sec, micros
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            year, month, day, hour, min, sec
+        )
+    };
+    Ok(Value::DateTime(formatted))
+}
+
+fn decode_binary_time(payload: &[u8], pos: &mut usize) -> Result<Value> {
+    if *pos >= payload.len() {
+        return Err(Error::protocol("truncated MySQL binary TIME"));
+    }
+    let len = payload[*pos] as usize;
+    *pos += 1;
+    if *pos + len > payload.len() {
+        return Err(Error::protocol("truncated MySQL binary TIME body"));
+    }
+    let slice = &payload[*pos..*pos + len];
+    *pos += len;
+
+    if len == 0 {
+        return Ok(Value::Time("00:00:00".to_string()));
+    }
+    let neg = slice[0] != 0;
+    let days = if len >= 5 {
+        u32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]])
+    } else {
+        0
+    };
+    let (hour, min, sec) = if len >= 8 {
+        (
+            (days as u64)
+                .saturating_mul(24)
+                .saturating_add(slice[5] as u64),
+            slice[6],
+            slice[7],
+        )
+    } else {
+        (0u64, 0, 0)
+    };
+    let micros = if len >= 12 {
+        u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]])
+    } else {
+        0
+    };
+    let sign = if neg { "-" } else { "" };
+    let formatted = if micros > 0 {
+        format!("{}{:02}:{:02}:{:02}.{:06}", sign, hour, min, sec, micros)
+    } else {
+        format!("{}{:02}:{:02}:{:02}", sign, hour, min, sec)
+    };
+    Ok(Value::Time(formatted))
+}
+
+/// Decodes a MySQL text protocol resultset row (`COM_QUERY`).
+pub(crate) fn decode_text_row(
+    payload: &[u8],
+    defs: &[MySqlColumnDef],
+    columns: &Arc<Vec<Column>>,
+) -> Result<Row> {
+    let mut pos = 0usize;
+    let mut values = Vec::with_capacity(defs.len());
+
+    for def in defs.iter() {
+        if pos >= payload.len() {
+            return Err(Error::protocol("truncated MySQL text resultset row"));
+        }
+        if payload[pos] == 0xfb {
+            pos += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let raw = read_lenenc_bytes(payload, &mut pos)?;
+        let unsigned = (def.flags & FLAG_UNSIGNED) != 0;
+        let val = match def.col_type {
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_YEAR => {
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::decode("invalid UTF-8 in MySQL integer column"))?;
+                let n = s
+                    .parse::<i32>()
+                    .map_err(|_| Error::decode(format!("invalid MySQL integer `{}`", s)))?;
+                if def.col_type == MYSQL_TYPE_TINY
+                    || (def.col_type == MYSQL_TYPE_SHORT && !unsigned)
+                {
+                    Value::I16(n as i16)
+                } else {
+                    Value::I32(n)
+                }
+            }
+            MYSQL_TYPE_LONG => {
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::decode("invalid UTF-8 in MySQL INT column"))?;
+                if unsigned {
+                    let n = s.parse::<i64>().map_err(|_| {
+                        Error::decode(format!("invalid MySQL INT UNSIGNED `{}`", s))
+                    })?;
+                    Value::I64(n)
+                } else {
+                    let n = s
+                        .parse::<i32>()
+                        .map_err(|_| Error::decode(format!("invalid MySQL INT `{}`", s)))?;
+                    Value::I32(n)
+                }
+            }
+            MYSQL_TYPE_LONGLONG => {
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::decode("invalid UTF-8 in MySQL BIGINT column"))?;
+                if unsigned {
+                    let n = s.parse::<u64>().map_err(|_| {
+                        Error::decode(format!("invalid MySQL BIGINT UNSIGNED `{}`", s))
+                    })?;
+                    Value::U64(n)
+                } else {
+                    let n = s
+                        .parse::<i64>()
+                        .map_err(|_| Error::decode(format!("invalid MySQL BIGINT `{}`", s)))?;
+                    Value::I64(n)
+                }
+            }
+            MYSQL_TYPE_FLOAT => {
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::decode("invalid UTF-8 in MySQL FLOAT column"))?;
+                let f = s
+                    .parse::<f32>()
+                    .map_err(|_| Error::decode(format!("invalid MySQL FLOAT `{}`", s)))?;
+                Value::F32(f)
+            }
+            MYSQL_TYPE_DOUBLE => {
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::decode("invalid UTF-8 in MySQL DOUBLE column"))?;
+                let f = s
+                    .parse::<f64>()
+                    .map_err(|_| Error::decode(format!("invalid MySQL DOUBLE `{}`", s)))?;
+                Value::F64(f)
+            }
+            MYSQL_TYPE_DATE => Value::Date(String::from_utf8_lossy(raw).into_owned()),
+            MYSQL_TYPE_TIME => Value::Time(String::from_utf8_lossy(raw).into_owned()),
+            MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+                Value::DateTime(String::from_utf8_lossy(raw).into_owned())
+            }
+            MYSQL_TYPE_JSON => Value::Json(String::from_utf8_lossy(raw).into_owned()),
+            MYSQL_TYPE_BIT => Value::Bytes(raw.to_vec()),
+            MYSQL_TYPE_TINY_BLOB
+            | MYSQL_TYPE_MEDIUM_BLOB
+            | MYSQL_TYPE_LONG_BLOB
+            | MYSQL_TYPE_BLOB => {
+                if def.charset == BINARY_CHARSET {
+                    Value::Bytes(raw.to_vec())
+                } else {
+                    Value::Text(String::from_utf8_lossy(raw).into_owned())
+                }
+            }
+            _ => {
+                if def.charset == BINARY_CHARSET
+                    && def.col_type != MYSQL_TYPE_DECIMAL
+                    && def.col_type != MYSQL_TYPE_NEWDECIMAL
+                {
+                    Value::Bytes(raw.to_vec())
+                } else {
+                    Value::Text(String::from_utf8_lossy(raw).into_owned())
+                }
+            }
+        };
+        values.push(val);
+    }
+    Ok(Row::new(columns.clone(), values))
+}

@@ -1,0 +1,218 @@
+// Database error types, categories, and server-reported DatabaseError details.
+
+use std::{
+    fmt::{self, Debug, Display, Formatter},
+    io,
+};
+
+/// Result alias using [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Coarse classification of a [`Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Underlying TCP or I/O failure.
+    Io,
+    /// TLS handshake or certificate error.
+    Tls,
+    /// Wire-protocol framing or unexpected server message error.
+    Protocol,
+    /// Authentication rejected or unsupported auth mechanism.
+    Authentication,
+    /// Invalid connection URL, option, or SQL placeholder syntax.
+    Configuration,
+    /// Timed out waiting for an available connection from a pool.
+    PoolTimeout,
+    /// The connection pool has been closed.
+    PoolClosed,
+    /// Expected at least one row (`fetch_one`), but zero rows were returned.
+    RowNotFound,
+    /// Referenced column name or ordinal does not exist on the row.
+    ColumnNotFound,
+    /// Failed to convert a column value into the requested Fero type.
+    ColumnDecode,
+    /// Error returned by the database server (see [`Error::database_error`]).
+    Database,
+    /// Schema migration failure or invalid version/table configuration.
+    Migration,
+    /// Requested driver scheme is unsupported or its Fero feature is disabled.
+    UnsupportedDriver,
+}
+
+/// Structured error details returned by a PostgreSQL or MySQL server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseError {
+    /// SQLSTATE (e.g., `"23505"`) or numeric MySQL error code formatted as string.
+    pub code: Option<String>,
+    /// Server-supplied human-readable error message.
+    pub message: String,
+    /// Optional extended diagnostic detail (PostgreSQL `D` field).
+    pub detail: Option<String>,
+    /// Optional violated constraint name (PostgreSQL `n` field).
+    pub constraint: Option<String>,
+}
+
+impl DatabaseError {
+    /// Returns `true` if this error represents a unique-key / primary-key
+    /// constraint violation (`23505` in PostgreSQL, `1062` in MySQL).
+    pub fn is_unique_violation(&self) -> bool {
+        match &self.code {
+            Some(c) => c == "23505" || c == "1062",
+            None => false,
+        }
+    }
+
+    /// Returns `true` if this error represents a foreign-key violation
+    /// (`23503` in PostgreSQL, `1451` / `1452` in MySQL).
+    pub fn is_foreign_key_violation(&self) -> bool {
+        match &self.code {
+            Some(c) => c == "23503" || c == "1451" || c == "1452",
+            None => false,
+        }
+    }
+}
+
+/// Error returned by all operations in `db`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    kind: ErrorKind,
+    message: String,
+    db: Option<DatabaseError>,
+}
+
+impl Error {
+    /// Creates an error with the given [`ErrorKind`] and message.
+    pub fn new<S: Into<String>>(kind: ErrorKind, message: S) -> Error {
+        Error {
+            kind,
+            message: message.into(),
+            db: None,
+        }
+    }
+
+    /// Creates a server-reported database error.
+    pub fn database(err: DatabaseError) -> Error {
+        let msg = match &err.code {
+            Some(code) => format!("database error [{}]: {}", code, err.message),
+            None => format!("database error: {}", err.message),
+        };
+        Error {
+            kind: ErrorKind::Database,
+            message: msg,
+            db: Some(err),
+        }
+    }
+
+    /// Creates a [`ErrorKind::Protocol`] error.
+    pub fn protocol<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::Protocol, msg)
+    }
+
+    /// Creates a [`ErrorKind::Authentication`] error.
+    pub fn authentication<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::Authentication, msg)
+    }
+
+    /// Creates a [`ErrorKind::Configuration`] error.
+    pub fn configuration<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::Configuration, msg)
+    }
+
+    /// Creates a [`ErrorKind::ColumnDecode`] error.
+    pub fn decode<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::ColumnDecode, msg)
+    }
+
+    /// Creates a [`ErrorKind::ColumnNotFound`] error.
+    pub fn column_not_found<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::ColumnNotFound, msg)
+    }
+
+    /// Creates a [`ErrorKind::RowNotFound`] error.
+    pub fn row_not_found() -> Error {
+        Error::new(ErrorKind::RowNotFound, "no rows returned by query")
+    }
+
+    /// Creates a [`ErrorKind::PoolTimeout`] error.
+    pub fn pool_timeout() -> Error {
+        Error::new(
+            ErrorKind::PoolTimeout,
+            "timed out acquiring connection from pool",
+        )
+    }
+
+    /// Creates a [`ErrorKind::PoolClosed`] error.
+    pub fn pool_closed() -> Error {
+        Error::new(ErrorKind::PoolClosed, "connection pool is closed")
+    }
+
+    /// Creates a [`ErrorKind::Migration`] error.
+    pub fn migration<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::Migration, msg)
+    }
+
+    /// Creates an [`ErrorKind::UnsupportedDriver`] error.
+    pub fn unsupported_driver<S: Into<String>>(msg: S) -> Error {
+        Error::new(ErrorKind::UnsupportedDriver, msg)
+    }
+
+    /// Returns the error category.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the error message string.
+    pub fn message(&self) -> &str {
+        self.message.as_str()
+    }
+
+    /// Returns structured server error details if `self.kind() == ErrorKind::Database`.
+    pub fn database_error(&self) -> Option<&DatabaseError> {
+        match &self.db {
+            Some(d) => Some(d),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if the underlying error indicates a broken connection that
+    /// should be discarded rather than returned to the pool.
+    pub(crate) fn is_connection_broken(&self) -> bool {
+        self.kind == ErrorKind::Io
+            || self.kind == ErrorKind::Tls
+            || self.kind == ErrorKind::Protocol
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(self.message.as_str())
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error::new(ErrorKind::Io, format!("I/O error: {}", e))
+    }
+}
+
+impl From<url::ParseError> for Error {
+    fn from(e: url::ParseError) -> Error {
+        Error::configuration(format!("invalid database URL: {}", e))
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl From<tls::Error> for Error {
+    fn from(e: tls::Error) -> Error {
+        Error::new(ErrorKind::Tls, format!("TLS error: {}", e))
+    }
+}
+
+#[cfg(feature = "json")]
+impl From<json::Error> for Error {
+    fn from(e: json::Error) -> Error {
+        Error::decode(format!("JSON error: {}", e))
+    }
+}

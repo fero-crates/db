@@ -1,0 +1,387 @@
+// Driver-agnostic AnyPool and AnyTransaction with automatic `?` <-> `$1`
+// placeholder rebinding.
+
+use url::Url;
+
+use crate::{
+    error::Result,
+    pool::{PoolOptions, PoolStats, Transaction},
+    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    rebind::Dialect,
+    value::{Row, Value},
+};
+
+/// A runtime-selected connection pool that connects to either PostgreSQL or
+/// MySQL based on the URL scheme (`postgres://`, `postgresql://`, `mysql://`,
+/// `mariadb://`).
+///
+/// Unlike concrete pools (`PgPool` / `MySqlPool`), [`AnyPool`] and
+/// [`AnyTransaction`] have [`Executor::auto_rebind`] enabled (`true`), so
+/// queries written with either `?` or `$1, $2` placeholders run transparently
+/// against any enabled backend.
+#[derive(Clone)]
+pub struct AnyPool {
+    inner: inner::AnyPoolInner,
+}
+
+/// An active database transaction opened from an [`AnyPool`].
+///
+/// Automatically rebinds `?` / `$N` placeholders for the underlying backend.
+pub struct AnyTransaction {
+    tx: Transaction,
+}
+
+impl AnyPool {
+    /// Connects to a database inferred from `url`'s scheme using default
+    /// [`PoolOptions`].
+    pub async fn connect(url: &str) -> Result<AnyPool> {
+        AnyPool::connect_with(url, PoolOptions::new()).await
+    }
+
+    /// Connects to a database inferred from `url`'s scheme using explicit
+    /// [`PoolOptions`].
+    pub async fn connect_with(url: &str, options: PoolOptions) -> Result<AnyPool> {
+        let parsed = Url::parse(url)?;
+        inner::connect(parsed.scheme(), url, options)
+            .await
+            .map(|i| AnyPool { inner: i })
+    }
+
+    /// Returns the active backend's SQL [`Dialect`].
+    pub fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
+    /// Returns current utilization statistics for the underlying pool.
+    pub fn stats(&self) -> PoolStats {
+        self.inner.stats()
+    }
+
+    /// Closes the underlying connection pool.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    /// Begins a new database transaction on the underlying pool.
+    pub async fn begin(&self) -> Result<AnyTransaction> {
+        let tx = self.inner.begin().await?;
+        Ok(AnyTransaction { tx })
+    }
+}
+
+impl AnyTransaction {
+    /// Returns the active backend's SQL [`Dialect`].
+    pub fn dialect(&self) -> Dialect {
+        self.tx.dialect()
+    }
+
+    /// Commits the transaction.
+    pub async fn commit(self) -> Result<()> {
+        self.tx.commit().await
+    }
+
+    /// Rolls back the transaction.
+    pub async fn rollback(self) -> Result<()> {
+        self.tx.rollback().await
+    }
+}
+
+impl<'p> Executor for &'p AnyPool {
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
+    fn auto_rebind(&self) -> bool {
+        true
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        let inner = self.inner.clone();
+        box_future(async move { inner.execute_raw(sql, args).await })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        let inner = self.inner.clone();
+        box_future(async move { inner.fetch_all_raw(sql, args).await })
+    }
+}
+
+impl<'p> Executor for &'p mut AnyTransaction {
+    fn dialect(&self) -> Dialect {
+        self.tx.dialect()
+    }
+
+    fn auto_rebind(&self) -> bool {
+        true
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move { self.tx.execute_inner(sql, args).await })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move { self.tx.fetch_all_inner(sql, args).await })
+    }
+}
+
+#[cfg(all(feature = "postgres", feature = "mysql"))]
+mod inner {
+    use crate::{
+        error::{Error, Result},
+        mysql::MySqlPool,
+        pool::{PoolOptions, PoolStats, Transaction},
+        postgres::PgPool,
+        query::ExecuteResult,
+        rebind::Dialect,
+        value::{Row, Value},
+    };
+
+    #[derive(Clone)]
+    pub(super) enum AnyPoolInner {
+        Pg(PgPool),
+        MySql(MySqlPool),
+    }
+
+    pub(super) async fn connect(
+        scheme: &str,
+        url: &str,
+        opts: PoolOptions,
+    ) -> Result<AnyPoolInner> {
+        match scheme {
+            "postgres" | "postgresql" => {
+                Ok(AnyPoolInner::Pg(PgPool::connect_url_with(url, opts).await?))
+            }
+            "mysql" | "mariadb" => Ok(AnyPoolInner::MySql(
+                MySqlPool::connect_url_with(url, opts).await?,
+            )),
+            other => Err(Error::unsupported_driver(
+                format!(
+                "unsupported database URL scheme `{}://`",
+                other
+            ),
+            )),
+        }
+    }
+
+    impl AnyPoolInner {
+        pub(super) fn dialect(&self) -> Dialect {
+            match self {
+                AnyPoolInner::Pg(_) => Dialect::Postgres,
+                AnyPoolInner::MySql(_) => Dialect::MySql,
+            }
+        }
+
+        pub(super) fn stats(&self) -> PoolStats {
+            match self {
+                AnyPoolInner::Pg(p) => p.stats(),
+                AnyPoolInner::MySql(p) => p.stats(),
+            }
+        }
+
+        pub(super) fn close(&self) {
+            match self {
+                AnyPoolInner::Pg(p) => p.close(),
+                AnyPoolInner::MySql(p) => p.close(),
+            }
+        }
+
+        pub(super) async fn begin(&self) -> Result<Transaction> {
+            match self {
+                AnyPoolInner::Pg(p) => p.begin().await,
+                AnyPoolInner::MySql(p) => p.begin().await,
+            }
+        }
+
+        pub(super) async fn execute_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<ExecuteResult> {
+            match self {
+                AnyPoolInner::Pg(p) => {
+                    let mut conn = p.acquire().await?;
+                    conn.execute_inner(sql, args).await
+                }
+                AnyPoolInner::MySql(p) => {
+                    let mut conn = p.acquire().await?;
+                    conn.execute_inner(sql, args).await
+                }
+            }
+        }
+
+        pub(super) async fn fetch_all_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<Vec<Row>> {
+            match self {
+                AnyPoolInner::Pg(p) => {
+                    let mut conn = p.acquire().await?;
+                    conn.fetch_all_inner(sql, args).await
+                }
+                AnyPoolInner::MySql(p) => {
+                    let mut conn = p.acquire().await?;
+                    conn.fetch_all_inner(sql, args).await
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "postgres", not(feature = "mysql")))]
+mod inner {
+    use crate::{
+        error::{Error, Result},
+        pool::{PoolOptions, PoolStats, Transaction},
+        postgres::PgPool,
+        query::ExecuteResult,
+        rebind::Dialect,
+        value::{Row, Value},
+    };
+
+    #[derive(Clone)]
+    pub(super) struct AnyPoolInner(PgPool);
+
+    pub(super) async fn connect(
+        scheme: &str,
+        url: &str,
+        opts: PoolOptions,
+    ) -> Result<AnyPoolInner> {
+        match scheme {
+            "postgres" | "postgresql" => {
+                Ok(AnyPoolInner(PgPool::connect_url_with(url, opts).await?))
+            }
+            "mysql" | "mariadb" => Err(Error::unsupported_driver(
+                "MySQL driver is not enabled; add feature `mysql` to crate `db`",
+            )),
+            other => Err(Error::unsupported_driver(
+                format!(
+                "unsupported database URL scheme `{}://`",
+                other
+            ),
+            )),
+        }
+    }
+
+    impl AnyPoolInner {
+        pub(super) fn dialect(&self) -> Dialect {
+            Dialect::Postgres
+        }
+
+        pub(super) fn stats(&self) -> PoolStats {
+            self.0.stats()
+        }
+
+        pub(super) fn close(&self) {
+            self.0.close();
+        }
+
+        pub(super) async fn begin(&self) -> Result<Transaction> {
+            self.0.begin().await
+        }
+
+        pub(super) async fn execute_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<ExecuteResult> {
+            let mut conn = self.0.acquire().await?;
+            conn.execute_inner(sql, args).await
+        }
+
+        pub(super) async fn fetch_all_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<Vec<Row>> {
+            let mut conn = self.0.acquire().await?;
+            conn.fetch_all_inner(sql, args).await
+        }
+    }
+}
+
+#[cfg(all(feature = "mysql", not(feature = "postgres")))]
+mod inner {
+    use crate::{
+        error::{Error, Result},
+        mysql::MySqlPool,
+        pool::{PoolOptions, PoolStats, Transaction},
+        query::ExecuteResult,
+        rebind::Dialect,
+        value::{Row, Value},
+    };
+
+    #[derive(Clone)]
+    pub(super) struct AnyPoolInner(MySqlPool);
+
+    pub(super) async fn connect(
+        scheme: &str,
+        url: &str,
+        opts: PoolOptions,
+    ) -> Result<AnyPoolInner> {
+        match scheme {
+            "mysql" | "mariadb" => Ok(AnyPoolInner(MySqlPool::connect_url_with(url, opts).await?)),
+            "postgres" | "postgresql" => Err(Error::unsupported_driver(
+                "PostgreSQL driver is not enabled; add feature `postgres` to crate `db`",
+            )),
+            other => Err(Error::unsupported_driver(
+                format!(
+                "unsupported database URL scheme `{}://`",
+                other
+            ),
+            )),
+        }
+    }
+
+    impl AnyPoolInner {
+        pub(super) fn dialect(&self) -> Dialect {
+            Dialect::MySql
+        }
+
+        pub(super) fn stats(&self) -> PoolStats {
+            self.0.stats()
+        }
+
+        pub(super) fn close(&self) {
+            self.0.close();
+        }
+
+        pub(super) async fn begin(&self) -> Result<Transaction> {
+            self.0.begin().await
+        }
+
+        pub(super) async fn execute_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<ExecuteResult> {
+            let mut conn = self.0.acquire().await?;
+            conn.execute_inner(sql, args).await
+        }
+
+        pub(super) async fn fetch_all_raw(
+            &self,
+            sql: String,
+            args: Vec<Value>,
+        ) -> Result<Vec<Row>> {
+            let mut conn = self.0.acquire().await?;
+            conn.fetch_all_inner(sql, args).await
+        }
+    }
+}

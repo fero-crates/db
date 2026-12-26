@@ -1,0 +1,148 @@
+//! Compile-time `#[derive(FromRow)]` macro for mapping SQL [`Row`](crate::Row)s
+//! into structs.
+//!
+//! Supported field attributes (`#[db(...)]`):
+//! - `#[db(rename = "col_name")]`: read from a differently named SQL column.
+//! - `#[db(default)]`: fall back to `Default::default()` when the column is absent or `NULL`.
+//! - `#[db(skip)]`: do not read any column; initialize with `Default::default()`.
+//! - `#[db(flatten)]`: decode a nested `FromRow` struct from the same row.
+//! - `#[db(json)]`: decode a JSON column via `db::Json<T>` (requires the `json` feature).
+
+use std::{
+    macros::{AttrArgs, Code, Error, FromAttrs, Kind, TypeInfo, quote},
+    option::Option,
+    result::Result::{self, Err, Ok},
+    string::String,
+    vec::Vec,
+};
+
+struct FieldDbAttrs {
+    rename: Option<String>,
+    default: bool,
+    skip: bool,
+    flatten: bool,
+    json: bool,
+}
+
+impl FromAttrs for FieldDbAttrs {
+    fn from_attrs(a: &mut AttrArgs) -> Result<FieldDbAttrs, Error> {
+        Ok(FieldDbAttrs {
+            rename: a.get::<Option<String>>("rename")?,
+            default: a.get::<bool>("default")?,
+            skip: a.get::<bool>("skip")?,
+            flatten: a.get::<bool>("flatten")?,
+            json: a.get::<bool>("json")?,
+        })
+    }
+}
+
+/// Derives `db::FromRow` for a struct with named fields.
+#[derive_macro(FromRow, attrs = [db])]
+pub fn derive_from_row(t: &TypeInfo) -> Result<Code, Error> {
+    if t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[derive(FromRow)] is only supported on structs",
+        ));
+    }
+    let v = &t.variants()[0];
+    if v.kind() != Kind::Named {
+        return Err(Error::at(
+            t,
+            "#[derive(FromRow)] requires a struct with named fields",
+        ));
+    }
+
+    let mut inits: Vec<Code> = Vec::new();
+    for f in v.fields().iter() {
+        let attrs: FieldDbAttrs = f.parse_attrs("db")?;
+        if attrs.skip && (attrs.rename.is_some() || attrs.flatten || attrs.json) {
+            return Err(Error::at(
+                f,
+                "#[db(skip)] cannot be combined with rename, flatten, or json",
+            ));
+        }
+        if attrs.flatten && (attrs.rename.is_some() || attrs.json || attrs.default) {
+            return Err(Error::at(
+                f,
+                "#[db(flatten)] cannot be combined with rename, json, or default",
+            ));
+        }
+
+        let fname = f.ident();
+        let ty_code = Code::from_text(f.ty().text());
+
+        if attrs.skip {
+            inits.push(
+                quote! {
+                #fname: <#ty_code as ::std::default::Default>::default(),
+            },
+            );
+            continue;
+        }
+        if attrs.flatten {
+            inits.push(
+                quote! {
+                #fname: <#ty_code as ::db::FromRow>::from_row(__row)?,
+            },
+            );
+            continue;
+        }
+
+        let col_name = match attrs.rename {
+            Option::Some(r) => r,
+            Option::None => fname.to_string(),
+        };
+        let col_lit = Code::from_text(format!("{:?}", col_name).as_str());
+
+        if attrs.json {
+            if attrs.default {
+                inits.push(
+                    quote! {
+                    #fname: if __row.has_column(#col_lit) {
+                        match __row.get_raw(#col_lit)? {
+                            ::db::Value::Null => <#ty_code as ::std::default::Default>::default(),
+                            _ => __row.try_get::<::db::Json<#ty_code>, _>(#col_lit)?.0,
+                        }
+                    } else {
+                        <#ty_code as ::std::default::Default>::default()
+                    },
+                },
+                );
+            } else {
+                inits.push(
+                    quote! {
+                    #fname: __row.try_get::<::db::Json<#ty_code>, _>(#col_lit)?.0,
+                },
+                );
+            }
+        } else if attrs.default {
+            inits.push(
+                quote! {
+                #fname: if __row.has_column(#col_lit) {
+                    match __row.get_raw(#col_lit)? {
+                        ::db::Value::Null => <#ty_code as ::std::default::Default>::default(),
+                        _ => __row.try_get::<#ty_code, _>(#col_lit)?,
+                    }
+                } else {
+                    <#ty_code as ::std::default::Default>::default()
+                },
+            },
+            );
+        } else {
+            inits.push(
+                quote! {
+                #fname: __row.try_get::<#ty_code, _>(#col_lit)?,
+            },
+            );
+        }
+    }
+
+    let methods = quote! {
+        fn from_row(__row: &::db::Row) -> ::db::Result<Self> {
+            let _ = __row;
+            ::std::result::Result::Ok(Self { #inits })
+        }
+    };
+    Ok(t.impl_for_with("::db::FromRow", Code::from_text("::db::FromValue"), methods))
+}

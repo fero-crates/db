@@ -1,0 +1,74 @@
+// Runnable example demonstrating QueryBuilder, lexical SQL rebind (`?` <-> `$1`),
+// and `#[derive(db::FromRow)]` row mapping.
+
+use std::sync::Arc;
+
+use db::{Column, Dialect, FromRow, QueryBuilder, Row, Value, rebind_sql};
+
+#[derive(Debug, db::FromRow)]
+struct Account {
+    id: i64,
+    #[db(rename = "full_name")]
+    name: String,
+    #[db(default)]
+    bio: String,
+    #[db(skip)]
+    cached: bool,
+}
+
+fn main() {
+    // 1. Dynamic QueryBuilder renders native placeholders for each dialect
+    let mut qb = QueryBuilder::new("SELECT id, full_name, bio FROM accounts WHERE id IN (");
+    {
+        let mut sep = qb.separated(", ");
+        for id in [10i64, 20, 30] {
+            sep.push_bind(id);
+        }
+    }
+    qb.push(") AND active = ").push_bind(true);
+
+    let (pg_sql, pg_args) = qb.render(Dialect::Postgres);
+    let (my_sql, my_args) = qb.render(Dialect::MySql);
+    println!("Postgres SQL: {}  ({} args)", pg_sql, pg_args.len());
+    println!("MySQL    SQL: {}  ({} args)", my_sql, my_args.len());
+
+    // 2. Lexical placeholder rebinding skips literals/comments and handles `??` & `$1 ... $1`
+    let (rewritten_pg, _) = rebind_sql(
+        "SELECT * FROM docs WHERE title = ? AND body ?? 'author' /* keep ? */",
+        &[Value::Text("Guide".to_string())],
+        Dialect::Postgres,
+    )
+    .unwrap();
+    println!("Rebound PG:   {}", rewritten_pg);
+
+    let (rewritten_my, expanded) = rebind_sql(
+        "SELECT * FROM accounts WHERE email = $1 OR backup_email = $1",
+        &[Value::Text("alice@example.com".to_string())],
+        Dialect::MySql,
+    )
+    .unwrap();
+    println!(
+        "Rebound MySQL: {}  ({} expanded args)",
+        rewritten_my,
+        expanded.len()
+    );
+
+    // 3. Compile-time #[derive(FromRow)]
+    let cols = Arc::new(
+        vec![
+        Column {
+            name: "id".to_string(),
+            type_name: "INT8".to_string(),
+            ordinal: 0,
+        },
+        Column {
+            name: "full_name".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 1,
+        },
+    ],
+    );
+    let row = Row::new(cols, vec![Value::I64(7), Value::Text("Alice".to_string())]);
+    let acct = Account::from_row(&row).unwrap();
+    println!("Decoded struct: {:?}", acct);
+}

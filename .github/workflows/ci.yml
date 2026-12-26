@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Fero
+        run: curl -fsSL https://raw.githubusercontent.com/fero-lang/fero/main/install.sh | sh
+      - name: Add Fero to PATH
+        run: echo "$HOME/.fero/bin" >> "$GITHUB_PATH"
+      - name: Format check
+        run: fero fmt --check
+      - name: Check (no default features)
+        run: fero check --all-targets --no-default-features -D warnings
+      - name: Check (postgres)
+        run: fero check --all-targets --features postgres -D warnings
+      - name: Check (mysql)
+        run: fero check --all-targets --features mysql -D warnings
+      - name: Check (chrono,json without drivers)
+        run: fero check --all-targets --features "chrono,json" -D warnings
+      - name: Check (all features)
+        run: fero check --all-targets --all-features -D warnings
+      - name: Check benchmarks
+        run: fero bench --no-run --check --all-features -D warnings
+      - name: Test (no default features)
+        run: fero test --no-default-features
+      - name: Test (chrono,json without drivers)
+        run: fero test --features "chrono,json"
+      - name: Test (postgres)
+        run: fero test --features postgres
+      - name: Test (mysql)
+        run: fero test --features mysql
+      - name: Test (all features)
+        run: fero test --all-features
+      - name: Run basic example
+        run: fero run --example basic --all-features
+      - name: Doc check
+        run: fero doc --no-deps --all-features -D warnings

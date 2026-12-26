@@ -1,0 +1,323 @@
+#![deny(missing_docs)]
+//! Pure-Fero asynchronous SQL database client, connection pool, query builder,
+//! schema migrator, and wire-protocol drivers for PostgreSQL and MySQL.
+//!
+//! # Features
+//!
+//! No database drivers are enabled by default (`default = []`). Enable only the
+//! backends and optional type adapters your application needs:
+//!
+//! - `postgres`: pure-Fero async PostgreSQL Wire Protocol v3 driver (SCRAM-SHA-256, MD5, TLS,
+//!   Extended Query with prepared-statement cache, [`PgPool`]).
+//! - `mysql`: pure-Fero async MySQL 4.1+/8.x driver (`mysql_native_password`,
+//!   `caching_sha2_password` over TLS or RSA-OAEP-SHA1, binary prepared statements with cache,
+//!   [`MySqlPool`]).
+//! - `chrono`: `IntoValue` / `FromValue` conversions for `chrono::NaiveDate`, `chrono::NaiveTime`,
+//!   `chrono::NaiveDateTime`, and `chrono::DateTime<chrono::Utc>`.
+//! - `json`: [`Json<T>`] wrapper and `json::Value` support for `JSON` / `JSONB` columns.
+//!
+//! # Placeholder Handling (`?` vs `$1, $2`)
+//!
+//! PostgreSQL uses positional `$1, $2, ...` placeholders while MySQL uses
+//! sequential `?` placeholders. `db` handles this cleanly at three layers:
+//!
+//! 1. **Concrete pools** (`PgPool`, `MySqlPool`) pass SQL through untouched by default
+//!    (`Executor::auto_rebind() == false`), so dialect-specific syntax such as PostgreSQL JSONB `?`
+//!    operators or `$1 ... $1` parameter reuse works natively without surprises. Call `.rebind()`
+//!    on any [`Query`] to opt into automatic rewriting.
+//! 2. **Cross-database [`AnyPool`]** enables automatic lexical placeholder rewriting (`rebind_sql`)
+//!    for both `?` -> `$N` (`??` escapes a literal `?`) and `$N` -> `?` (including out-of-order and
+//!    repeated `$1` expansion), skipping string literals, dollar-quoted strings, quoted
+//!    identifiers, and SQL comments.
+//! 3. **[`QueryBuilder`]** dynamically emits `$1, $2` or `?, ?` for the target [`Dialect`] when
+//!    building dynamic `WHERE` / `IN (...)` / `VALUES` clauses.
+//!
+//! # Quick Start
+//!
+//! ```fero,no_run
+//! use db::prelude::*;
+//!
+//! #[derive(Debug, db::FromRow)]
+//! struct User {
+//!     id: i64,
+//!     name: String,
+//!     #[db(default)]
+//!     email: String,
+//! }
+//!
+//! # #[cfg(feature = "postgres")]
+//! async fn demo() -> db::Result<()> {
+//!     let pool = PgPool::connect("postgres://postgres:secret@127.0.0.1:5432/app").await?;
+//!
+//!     let mut tx = pool.begin().await?;
+//!     db::query("INSERT INTO users (name, email) VALUES ($1, $2)")
+//!         .bind("alice")
+//!         .bind("alice@example.com")
+//!         .execute(&mut tx)
+//!         .await?;
+//!     tx.commit().await?;
+//!
+//!     let users: Vec<User> = db::query_as("SELECT id, name, email FROM users WHERE name = $1")
+//!         .bind("alice")
+//!         .fetch_all(&pool)
+//!         .await?;
+//!     println!("loaded {} user(s)", users.len());
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+mod any;
+#[doc(hidden)]
+pub mod derive;
+mod error;
+mod migrate;
+#[cfg(feature = "mysql")]
+mod mysql;
+mod pool;
+#[cfg(feature = "postgres")]
+mod postgres;
+mod query;
+mod rebind;
+mod value;
+
+/// Low-level driver extension points for building custom [`Pool`] backends.
+pub mod driver {
+    pub use crate::pool::{ConnOpener, PoolConnection};
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub use any::{AnyPool, AnyTransaction};
+pub use error::{DatabaseError, Error, ErrorKind, Result};
+pub use migrate::{Migration, Migrator};
+#[cfg(feature = "mysql")]
+pub use mysql::{
+    MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlPoolConn, MySqlTlsMode, MySqlTransaction,
+};
+pub use pool::{Pool, PoolConn, PoolOptions, PoolStats, Transaction};
+#[cfg(feature = "postgres")]
+pub use postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolConn, PgTlsMode, PgTransaction};
+pub use query::{
+    BoxFuture, ExecuteResult, Executor, Query, QueryAs, QueryBuilder, QueryScalar, Separated,
+    query, query_as, query_scalar,
+};
+pub use rebind::{Dialect, rebind_sql};
+#[cfg(feature = "json")]
+pub use value::Json;
+pub use value::{Column, ColumnIndex, FromRow, FromValue, IntoValue, Row, Value};
+
+pub use self::derive::FromRow;
+
+/// Commonly used types and traits for convenient glob importing (`use db::prelude::*;`).
+pub mod prelude {
+    #[cfg(feature = "json")]
+    pub use crate::Json;
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    pub use crate::{AnyPool, AnyTransaction};
+    pub use crate::{
+        Column, ColumnIndex, DatabaseError, Dialect, Error, ErrorKind, ExecuteResult, Executor,
+        FromRow, FromValue, IntoValue, Migration, Migrator, Pool, PoolConn, PoolOptions, PoolStats,
+        Query, QueryAs, QueryBuilder, QueryScalar, Result, Row, Transaction, Value, query,
+        query_as, query_scalar,
+    };
+    #[cfg(feature = "mysql")]
+    pub use crate::{MySqlConnectOptions, MySqlPool, MySqlTlsMode, MySqlTransaction};
+    #[cfg(feature = "postgres")]
+    pub use crate::{PgConnectOptions, PgPool, PgTlsMode, PgTransaction};
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn pg_md5_and_scram_helpers() {
+        use base64::prelude::*;
+        use crypto::{Digest, sha2::Sha256};
+
+        use crate::{
+            postgres::{
+                auth::{
+                    hmac_sha256, md5_auth_response, pbkdf2_hmac_sha256, scram_sha256_step2,
+                    verify_scram_server_final,
+                },
+                types::{OID_BOOL, OID_BYTEA, OID_INT8, decode_pg_value, encode_pg_param},
+                wire::parse_command_complete_rows,
+            },
+            value::Value,
+        };
+
+        // Deterministic PostgreSQL MD5 auth response
+        let md5 = md5_auth_response("postgres", "secret", [0x01, 0x02, 0x03, 0x04]);
+        assert!(md5.starts_with("md5"));
+        assert_eq!(md5.len(), 35);
+
+        // SCRAM-SHA-256 client/server proof verification
+        let salt = b"0123456789abcdef";
+        let salt_b64 = BASE64_STANDARD.encode(salt);
+        let client_nonce = "rOprNGfwEbeRWgbNEkqO";
+        let server_nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+        let client_first_bare = format!("n=,r={}", client_nonce);
+        let server_first = format!("r={},s={},i=4096", server_nonce, salt_b64);
+
+        let (client_final, expected_server_sig) = scram_sha256_step2(
+            "pencil",
+            client_nonce,
+            client_first_bare.as_str(),
+            server_first.as_str(),
+        )
+        .unwrap();
+        assert!(client_final.starts_with(format!("c=biws,r={},p=", server_nonce).as_str()));
+
+        // Verify server_sig matches independent derivation
+        let salted = pbkdf2_hmac_sha256(b"pencil", salt, 4096);
+        let client_key = hmac_sha256(salted.as_slice(), b"Client Key");
+        let _stored = Sha256::digest(client_key.as_slice());
+        let server_key = hmac_sha256(salted.as_slice(), b"Server Key");
+        let auth_msg = format!(
+            "{},{},c=biws,r={}",
+            client_first_bare, server_first, server_nonce
+        );
+        let server_sig = hmac_sha256(server_key.as_slice(), auth_msg.as_bytes());
+        assert_eq!(server_sig, expected_server_sig);
+
+        let server_final = format!("v={}", BASE64_STANDARD.encode(server_sig.as_slice()));
+        verify_scram_server_final(server_final.as_str(), expected_server_sig.as_slice()).unwrap();
+        assert!(verify_scram_server_final("v=AAAA", expected_server_sig.as_slice()).is_err());
+
+        // BYTEA hex + legacy octal roundtrip
+        let (oid, enc) = encode_pg_param(&Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(oid, OID_BYTEA);
+        let raw = enc.unwrap();
+        assert_eq!(raw.as_slice(), b"\\xdeadbeef");
+        assert_eq!(
+            decode_pg_value(OID_BYTEA, Some(raw.as_slice())).unwrap(),
+            Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            decode_pg_value(OID_BYTEA, Some(b"a\\134b\\000c")).unwrap(),
+            Value::Bytes(vec![b'a', b'\\', b'b', 0u8, b'c'])
+        );
+        assert_eq!(
+            decode_pg_value(OID_BOOL, Some(b"t")).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            decode_pg_value(OID_INT8, Some(b"-42")).unwrap(),
+            Value::I64(-42)
+        );
+        assert_eq!(parse_command_complete_rows(b"INSERT 0 1\0"), 1);
+        assert_eq!(parse_command_complete_rows(b"UPDATE 7\0"), 7);
+        assert_eq!(parse_command_complete_rows(b"DELETE 3\0"), 3);
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_auth_and_wire_helpers() {
+        use std::sync::Arc;
+
+        use crate::{
+            mysql::{
+                auth::{caching_sha2_password_response, mysql_native_password_response},
+                types::{
+                    FLAG_UNSIGNED, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
+                    MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING, decode_binary_row,
+                },
+                wire::{
+                    BINARY_CHARSET, MySqlColumnDef, read_lenenc_int, write_lenenc_bytes,
+                    write_lenenc_int,
+                },
+            },
+            value::{Column, Value},
+        };
+
+        let scramble = b"12345678901234567890";
+        assert!(mysql_native_password_response("", scramble).is_empty());
+        assert_eq!(mysql_native_password_response("secret", scramble).len(), 20);
+        assert!(caching_sha2_password_response("", scramble).is_empty());
+        assert_eq!(caching_sha2_password_response("secret", scramble).len(), 32);
+
+        // Length-encoded integer roundtrip and 0xfb rejection
+        for &n in [0u64, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216].iter() {
+            let mut buf = Vec::new();
+            write_lenenc_int(&mut buf, n);
+            let mut pos = 0usize;
+            assert_eq!(read_lenenc_int(buf.as_slice(), &mut pos).unwrap(), n);
+            assert_eq!(pos, buf.len());
+        }
+        let mut fb_pos = 0usize;
+        assert!(read_lenenc_int(&[0xfb], &mut fb_pos).is_err());
+
+        // Binary row decode with NULL, BIGINT UNSIGNED, VARCHAR, DATE, DATETIME, BLOB
+        let defs = vec![
+            MySqlColumnDef {
+                name: "id".to_string(),
+                charset: 63,
+                col_type: MYSQL_TYPE_LONGLONG,
+                flags: FLAG_UNSIGNED,
+            },
+            MySqlColumnDef {
+                name: "name".to_string(),
+                charset: 45,
+                col_type: MYSQL_TYPE_VAR_STRING,
+                flags: 0,
+            },
+            MySqlColumnDef {
+                name: "note".to_string(),
+                charset: 45,
+                col_type: MYSQL_TYPE_VAR_STRING,
+                flags: 0,
+            },
+            MySqlColumnDef {
+                name: "d".to_string(),
+                charset: 63,
+                col_type: MYSQL_TYPE_DATE,
+                flags: 0,
+            },
+            MySqlColumnDef {
+                name: "dt".to_string(),
+                charset: 63,
+                col_type: MYSQL_TYPE_DATETIME,
+                flags: 0,
+            },
+            MySqlColumnDef {
+                name: "raw".to_string(),
+                charset: BINARY_CHARSET,
+                col_type: MYSQL_TYPE_BLOB,
+                flags: 0,
+            },
+        ];
+        let cols = Arc::new(
+            defs.iter()
+                .enumerate()
+                .map(|(i, d)| Column {
+                    name: d.name.clone(),
+                    type_name: "COL".to_string(),
+                    ordinal: i,
+                })
+                .collect::<Vec<_>>(),
+        );
+        // 6 cols -> bitmap len = (6 + 7 + 2) / 8 = 1; col index 2 is NULL => bit (2+2)=4 => 0x10
+        let mut payload = vec![0x00u8, 0x10u8];
+        payload.extend_from_slice(&99u64.to_le_bytes());
+        write_lenenc_bytes(&mut payload, b"alice");
+        // col 2 is NULL
+        payload.extend_from_slice(&[4, 0xea, 0x07, 12, 26]); // 2026-12-26
+        payload.extend_from_slice(&[7, 0xea, 0x07, 12, 26, 14, 30, 5]); // 2026-12-26 14:30:05
+        write_lenenc_bytes(&mut payload, &[1, 2, 3]);
+
+        let row = decode_binary_row(payload.as_slice(), defs.as_slice(), &cols).unwrap();
+        assert_eq!(row.try_get::<u64, _>("id").unwrap(), 99);
+        assert_eq!(row.try_get::<String, _>("name").unwrap(), "alice");
+        assert_eq!(row.try_get::<Option<String>, _>("note").unwrap(), None);
+        assert_eq!(row.try_get::<String, _>("d").unwrap(), "2026-12-26");
+        assert_eq!(
+            row.try_get::<String, _>("dt").unwrap(),
+            "2026-12-26 14:30:05"
+        );
+        assert_eq!(
+            row.get_raw("raw").unwrap(),
+            &Value::Bytes(vec![1u8, 2, 3])
+        );
+    }
+}

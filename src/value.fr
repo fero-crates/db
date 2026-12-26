@@ -1,0 +1,862 @@
+// SQL Value representation, typed Encode/Decode traits, Column metadata, Row,
+// and FromRow mapping.
+
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+
+/// A dynamically typed SQL parameter or column value shared across all drivers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// SQL `NULL`.
+    Null,
+    /// Boolean (`BOOL` / `BOOLEAN`).
+    Bool(bool),
+    /// 16-bit signed integer (`SMALLINT` / `INT2`).
+    I16(i16),
+    /// 32-bit signed integer (`INT` / `INT4`).
+    I32(i32),
+    /// 64-bit signed integer (`BIGINT` / `INT8`).
+    I64(i64),
+    /// 64-bit unsigned integer (MySQL `BIGINT UNSIGNED`).
+    U64(u64),
+    /// 32-bit IEEE 754 floating point (`REAL` / `FLOAT4`).
+    F32(f32),
+    /// 64-bit IEEE 754 floating point (`DOUBLE PRECISION` / `FLOAT8`).
+    F64(f64),
+    /// UTF-8 text (`TEXT` / `VARCHAR` / `CHAR` / `NUMERIC` / `UUID`).
+    Text(String),
+    /// Raw binary bytes (`BYTEA` / `BLOB` / `VARBINARY`).
+    Bytes(Vec<u8>),
+    /// JSON text payload (`JSON` / `JSONB`).
+    Json(String),
+    /// ISO-8601 calendar date (`YYYY-MM-DD`).
+    Date(String),
+    /// ISO-8601 wall-clock time (`HH:MM:SS[.ffffff]`).
+    Time(String),
+    /// Naive date-time (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
+    DateTime(String),
+    /// Timezone-aware timestamp (RFC 3339 / ISO-8601 with offset).
+    TimestampTz(String),
+}
+
+impl Value {
+    /// Returns `true` if this value is [`Value::Null`].
+    pub fn is_null(&self) -> bool {
+        match self {
+            Value::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Returns a human-readable type label for diagnostics.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "NULL",
+            Value::Bool(_) => "BOOL",
+            Value::I16(_) => "INT2",
+            Value::I32(_) => "INT4",
+            Value::I64(_) => "INT8",
+            Value::U64(_) => "UINT8",
+            Value::F32(_) => "FLOAT4",
+            Value::F64(_) => "FLOAT8",
+            Value::Text(_) => "TEXT",
+            Value::Bytes(_) => "BYTES",
+            Value::Json(_) => "JSON",
+            Value::Date(_) => "DATE",
+            Value::Time(_) => "TIME",
+            Value::DateTime(_) => "DATETIME",
+            Value::TimestampTz(_) => "TIMESTAMPTZ",
+        }
+    }
+}
+
+/// Converts a Fero value into a SQL bind [`Value`].
+///
+/// Conversion is fallible so types such as `Json<T>` surface serialization
+/// errors cleanly instead of silently binding `NULL`.
+pub trait IntoValue {
+    /// Converts `self` into a [`Value`].
+    fn into_value(self) -> Result<Value>;
+}
+
+impl IntoValue for Value {
+    fn into_value(self) -> Result<Value> {
+        Ok(self)
+    }
+}
+
+impl IntoValue for bool {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Bool(self))
+    }
+}
+
+impl IntoValue for i8 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I16(self as i16))
+    }
+}
+
+impl IntoValue for i16 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I16(self))
+    }
+}
+
+impl IntoValue for i32 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I32(self))
+    }
+}
+
+impl IntoValue for i64 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I64(self))
+    }
+}
+
+impl IntoValue for u8 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I16(self as i16))
+    }
+}
+
+impl IntoValue for u16 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I32(self as i32))
+    }
+}
+
+impl IntoValue for u32 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::I64(self as i64))
+    }
+}
+
+impl IntoValue for u64 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::U64(self))
+    }
+}
+
+impl IntoValue for f32 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::F32(self))
+    }
+}
+
+impl IntoValue for f64 {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::F64(self))
+    }
+}
+
+impl IntoValue for String {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Text(self))
+    }
+}
+
+impl<'a> IntoValue for &'a str {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Text(self.to_string()))
+    }
+}
+
+impl<'a> IntoValue for &'a String {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Text(self.clone()))
+    }
+}
+
+impl IntoValue for Vec<u8> {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Bytes(self))
+    }
+}
+
+impl<'a> IntoValue for &'a [u8] {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Bytes(self.to_vec()))
+    }
+}
+
+impl<T: IntoValue> IntoValue for Option<T> {
+    fn into_value(self) -> Result<Value> {
+        match self {
+            Some(v) => v.into_value(),
+            None => Ok(Value::Null),
+        }
+    }
+}
+
+/// Decodes a SQL [`Value`] into a typed Fero value.
+pub trait FromValue: Sized {
+    /// Attempts to decode `value` into `Self`.
+    fn from_value(value: &Value) -> Result<Self>;
+}
+
+impl FromValue for Value {
+    fn from_value(value: &Value) -> Result<Value> {
+        Ok(value.clone())
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(value: &Value) -> Result<Option<T>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(T::from_value(value)?))
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(value: &Value) -> Result<bool> {
+        match value {
+            Value::Bool(b) => Ok(*b),
+            Value::I16(n) => Ok(*n != 0),
+            Value::I32(n) => Ok(*n != 0),
+            Value::I64(n) => Ok(*n != 0),
+            Value::U64(n) => Ok(*n != 0),
+            Value::Text(s) => match s.as_str() {
+                "t" | "true" | "TRUE" | "1" => Ok(true),
+                "f" | "false" | "FALSE" | "0" => Ok(false),
+                _ => Err(Error::decode(format!("cannot decode `{}` as bool", s))),
+            },
+            other => Err(Error::decode(
+                format!(
+                "expected BOOL, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+fn decode_i64(value: &Value) -> Result<i64> {
+    match value {
+        Value::I16(n) => Ok(*n as i64),
+        Value::I32(n) => Ok(*n as i64),
+        Value::I64(n) => Ok(*n),
+        Value::U64(n) => {
+            if *n <= i64::MAX as u64 {
+                Ok(*n as i64)
+            } else {
+                Err(Error::decode(format!("u64 {} overflows i64", n)))
+            }
+        }
+        Value::Text(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| Error::decode(format!("cannot parse `{}` as integer", s))),
+        other => Err(Error::decode(
+            format!(
+            "expected integer, found {}",
+            other.type_name()
+        ),
+        )),
+    }
+}
+
+impl FromValue for i8 {
+    fn from_value(value: &Value) -> Result<i8> {
+        let n = decode_i64(value)?;
+        if n < i8::MIN as i64 || n > i8::MAX as i64 {
+            return Err(Error::decode(format!("integer {} out of i8 range", n)));
+        }
+        Ok(n as i8)
+    }
+}
+
+impl FromValue for i16 {
+    fn from_value(value: &Value) -> Result<i16> {
+        let n = decode_i64(value)?;
+        if n < i16::MIN as i64 || n > i16::MAX as i64 {
+            return Err(Error::decode(format!("integer {} out of i16 range", n)));
+        }
+        Ok(n as i16)
+    }
+}
+
+impl FromValue for i32 {
+    fn from_value(value: &Value) -> Result<i32> {
+        let n = decode_i64(value)?;
+        if n < i32::MIN as i64 || n > i32::MAX as i64 {
+            return Err(Error::decode(format!("integer {} out of i32 range", n)));
+        }
+        Ok(n as i32)
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(value: &Value) -> Result<i64> {
+        decode_i64(value)
+    }
+}
+
+impl FromValue for u8 {
+    fn from_value(value: &Value) -> Result<u8> {
+        let n = u64::from_value(value)?;
+        if n > u8::MAX as u64 {
+            return Err(Error::decode(format!("integer {} out of u8 range", n)));
+        }
+        Ok(n as u8)
+    }
+}
+
+impl FromValue for u16 {
+    fn from_value(value: &Value) -> Result<u16> {
+        let n = u64::from_value(value)?;
+        if n > u16::MAX as u64 {
+            return Err(Error::decode(format!("integer {} out of u16 range", n)));
+        }
+        Ok(n as u16)
+    }
+}
+
+impl FromValue for u32 {
+    fn from_value(value: &Value) -> Result<u32> {
+        let n = u64::from_value(value)?;
+        if n > u32::MAX as u64 {
+            return Err(Error::decode(format!("integer {} out of u32 range", n)));
+        }
+        Ok(n as u32)
+    }
+}
+
+impl FromValue for u64 {
+    fn from_value(value: &Value) -> Result<u64> {
+        match value {
+            Value::U64(n) => Ok(*n),
+            Value::I16(n) if *n >= 0 => Ok(*n as u64),
+            Value::I32(n) if *n >= 0 => Ok(*n as u64),
+            Value::I64(n) if *n >= 0 => Ok(*n as u64),
+            Value::Text(s) => s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| Error::decode(format!("cannot parse `{}` as u64", s))),
+            other => Err(Error::decode(
+                format!(
+                "expected unsigned integer, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(value: &Value) -> Result<f32> {
+        match value {
+            Value::F32(f) => Ok(*f),
+            Value::F64(f) => {
+                let narrowed = *f as f32;
+                if f.is_finite() && !narrowed.is_finite() {
+                    return Err(Error::decode(format!("f64 {} overflows f32", f)));
+                }
+                Ok(narrowed)
+            }
+            Value::I16(n) => Ok(*n as f32),
+            Value::I32(n) => Ok(*n as f32),
+            Value::I64(n) => Ok(*n as f32),
+            Value::U64(n) => Ok(*n as f32),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| Error::decode(format!("cannot parse `{}` as f32", s))),
+            other => Err(Error::decode(
+                format!(
+                "expected FLOAT4, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(value: &Value) -> Result<f64> {
+        match value {
+            Value::F64(f) => Ok(*f),
+            Value::F32(f) => Ok(*f as f64),
+            Value::I16(n) => Ok(*n as f64),
+            Value::I32(n) => Ok(*n as f64),
+            Value::I64(n) => Ok(*n as f64),
+            Value::U64(n) => Ok(*n as f64),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| Error::decode(format!("cannot parse `{}` as f64", s))),
+            other => Err(Error::decode(
+                format!(
+                "expected FLOAT8, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+impl FromValue for String {
+    fn from_value(value: &Value) -> Result<String> {
+        match value {
+            Value::Text(s)
+            | Value::Json(s)
+            | Value::Date(s)
+            | Value::Time(s)
+            | Value::DateTime(s)
+            | Value::TimestampTz(s) => Ok(s.clone()),
+            Value::Bytes(b) => std::str::from_utf8(b.as_slice())
+                .map(|s| s.to_string())
+                .map_err(|_| Error::decode("column bytes are not valid UTF-8")),
+            other => Err(Error::decode(
+                format!(
+                "expected TEXT, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+impl FromValue for Vec<u8> {
+    fn from_value(value: &Value) -> Result<Vec<u8>> {
+        match value {
+            Value::Bytes(b) => Ok(b.clone()),
+            Value::Text(s) | Value::Json(s) => Ok(s.as_bytes().to_vec()),
+            other => Err(Error::decode(
+                format!(
+                "expected BYTES, found {}",
+                other.type_name()
+            ),
+            )),
+        }
+    }
+}
+
+// --- Optional `chrono` integrations -----------------------------------------
+
+#[cfg(feature = "chrono")]
+impl IntoValue for chrono::NaiveDate {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Date(self.format("%Y-%m-%d").to_string()))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl FromValue for chrono::NaiveDate {
+    fn from_value(value: &Value) -> Result<chrono::NaiveDate> {
+        let s = match value {
+            Value::Date(s) | Value::Text(s) => s.as_str(),
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected DATE, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            .map_err(|e| Error::decode(format!("invalid NaiveDate `{}`: {}", s, e)))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl IntoValue for chrono::NaiveTime {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::Time(self.format("%H:%M:%S%.f").to_string()))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl FromValue for chrono::NaiveTime {
+    fn from_value(value: &Value) -> Result<chrono::NaiveTime> {
+        let s = match value {
+            Value::Time(s) | Value::Text(s) => s.as_str(),
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected TIME, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        let t = s.trim();
+        chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f")
+            .or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M:%S"))
+            .map_err(|e| Error::decode(format!("invalid NaiveTime `{}`: {}", s, e)))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl IntoValue for chrono::NaiveDateTime {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::DateTime(
+            self.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
+        ))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl FromValue for chrono::NaiveDateTime {
+    fn from_value(value: &Value) -> Result<chrono::NaiveDateTime> {
+        let s = match value {
+            Value::DateTime(s) | Value::Text(s) => s.as_str(),
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected DATETIME, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        parse_naive_datetime(s)
+    }
+}
+
+#[cfg(feature = "chrono")]
+fn parse_naive_datetime(s: &str) -> Result<chrono::NaiveDateTime> {
+    let t = s.trim();
+    chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S"))
+        .map_err(|e| Error::decode(format!("invalid NaiveDateTime `{}`: {}", s, e)))
+}
+
+#[cfg(feature = "chrono")]
+impl IntoValue for chrono::DateTime<chrono::Utc> {
+    fn into_value(self) -> Result<Value> {
+        Ok(Value::TimestampTz(self.to_rfc3339()))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl FromValue for chrono::DateTime<chrono::Utc> {
+    fn from_value(value: &Value) -> Result<chrono::DateTime<chrono::Utc>> {
+        let s = match value {
+            Value::TimestampTz(s) | Value::DateTime(s) | Value::Text(s) => s.as_str(),
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected TIMESTAMPTZ, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        let t = s.trim();
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+            return Ok(dt.with_timezone(&chrono::Utc));
+        }
+        // Normalize PostgreSQL text timestamps such as `2026-01-02 03:04:05+00`
+        // or `2026-01-02 03:04:05+0530`
+        let norm = normalize_pg_timestamptz(t);
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(norm.as_str()) {
+            return Ok(dt.with_timezone(&chrono::Utc));
+        }
+        // Fallback for offset-less UTC DATETIME/TIMESTAMP strings (e.g., MySQL)
+        if let Ok(naive) = parse_naive_datetime(t) {
+            return Ok(naive.and_utc());
+        }
+        Err(Error::decode(format!("invalid DateTime<Utc> `{}`", s)))
+    }
+}
+
+#[cfg(feature = "chrono")]
+fn normalize_pg_timestamptz(s: &str) -> String {
+    let mut out = s.replace(' ', "T");
+    let bytes = out.as_bytes();
+    if bytes.len() >= 3 {
+        let sign = bytes[bytes.len() - 3];
+        if (sign == b'+' || sign == b'-')
+            && bytes[bytes.len() - 2].is_ascii_digit()
+            && bytes[bytes.len() - 1].is_ascii_digit()
+        {
+            out.push_str(":00");
+            return out;
+        }
+    }
+    if bytes.len() >= 5 {
+        let sign = bytes[bytes.len() - 5];
+        if (sign == b'+' || sign == b'-')
+            && bytes[bytes.len() - 4].is_ascii_digit()
+            && bytes[bytes.len() - 3].is_ascii_digit()
+            && bytes[bytes.len() - 2].is_ascii_digit()
+            && bytes[bytes.len() - 1].is_ascii_digit()
+        {
+            let split = out.len() - 2;
+            let mut with_colon = String::with_capacity(out.len() + 1);
+            with_colon.push_str(&out[..split]);
+            with_colon.push(':');
+            with_colon.push_str(&out[split..]);
+            return with_colon;
+        }
+    }
+    out
+}
+
+// --- Optional `json` integrations -------------------------------------------
+
+/// Wrapper type for binding and decoding any `serde::Serialize` /
+/// `serde::DeserializeOwned` value as a SQL `JSON` / `JSONB` column.
+#[cfg(feature = "json")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Json<T>(pub T);
+
+#[cfg(feature = "json")]
+impl<T: serde::Serialize> IntoValue for Json<T> {
+    fn into_value(self) -> Result<Value> {
+        let s = json::to_string(&self.0)?;
+        Ok(Value::Json(s))
+    }
+}
+
+#[cfg(feature = "json")]
+impl<T: serde::DeserializeOwned> FromValue for Json<T> {
+    fn from_value(value: &Value) -> Result<Json<T>> {
+        let s = match value {
+            Value::Null => "null",
+            Value::Json(s) | Value::Text(s) => s.as_str(),
+            Value::Bytes(b) => std::str::from_utf8(b.as_slice())
+                .map_err(|_| Error::decode("JSON column bytes are not valid UTF-8"))?,
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected JSON, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        let parsed: T = json::from_str(s)?;
+        Ok(Json(parsed))
+    }
+}
+
+#[cfg(feature = "json")]
+impl IntoValue for json::Value {
+    fn into_value(self) -> Result<Value> {
+        let s = json::to_string(&self)?;
+        Ok(Value::Json(s))
+    }
+}
+
+#[cfg(feature = "json")]
+impl FromValue for json::Value {
+    fn from_value(value: &Value) -> Result<json::Value> {
+        let s = match value {
+            Value::Json(s) | Value::Text(s) => s.as_str(),
+            Value::Bytes(b) => std::str::from_utf8(b.as_slice())
+                .map_err(|_| Error::decode("JSON column bytes are not valid UTF-8"))?,
+            other => {
+                return Err(Error::decode(
+                    format!(
+                    "expected JSON, found {}",
+                    other.type_name()
+                ),
+                ));
+            }
+        };
+        Ok(json::from_str(s)?)
+    }
+}
+
+// --- Column metadata, Row, and FromRow --------------------------------------
+
+/// Metadata describing a single column in a [`Row`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    /// Column name or alias returned by the query.
+    pub name: String,
+    /// Driver-reported SQL type name (for example, `"INT8"`, `"TEXT"`, `"VARCHAR"`).
+    pub type_name: String,
+    /// Zero-based ordinal position in the row.
+    pub ordinal: usize,
+}
+
+/// Indexes a column in a [`Row`] either by zero-based `usize` ordinal or by
+/// `&str` column name.
+pub trait ColumnIndex {
+    /// Resolves this index to a zero-based column ordinal in `row`.
+    fn resolve(&self, row: &Row) -> Result<usize>;
+}
+
+impl ColumnIndex for usize {
+    fn resolve(&self, row: &Row) -> Result<usize> {
+        if *self < row.values.len() {
+            Ok(*self)
+        } else {
+            Err(Error::column_not_found(
+                format!(
+                "column index {} out of bounds (row has {} columns)",
+                *self,
+                row.values.len()
+            ),
+            ))
+        }
+    }
+}
+
+impl<'a> ColumnIndex for &'a str {
+    fn resolve(&self, row: &Row) -> Result<usize> {
+        for (idx, col) in row.columns.iter().enumerate() {
+            if col.name.as_str() == *self {
+                if idx < row.values.len() {
+                    return Ok(idx);
+                }
+                return Err(Error::column_not_found(
+                    format!(
+                    "column `{}` at index {} out of bounds (row has {} values)",
+                    *self,
+                    idx,
+                    row.values.len()
+                ),
+                ));
+            }
+        }
+        Err(Error::column_not_found(
+            format!(
+            "column `{}` not found in result row",
+            *self
+        ),
+        ))
+    }
+}
+
+/// A single row returned by a SQL query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    columns: Arc<Vec<Column>>,
+    values: Vec<Value>,
+}
+
+impl Row {
+    /// Constructs a [`Row`] from shared column metadata and column values.
+    pub fn new(columns: Arc<Vec<Column>>, values: Vec<Value>) -> Row {
+        Row { columns, values }
+    }
+
+    /// Returns the number of columns in this row.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` if this row has zero columns.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Returns the column descriptors for this row.
+    pub fn columns(&self) -> &[Column] {
+        self.columns.as_slice()
+    }
+
+    /// Returns the raw [`Value`] at `index` (ordinal or column name).
+    pub fn get_raw<I: ColumnIndex>(&self, index: I) -> Result<&Value> {
+        let ord = index.resolve(self)?;
+        self.values.get(ord).ok_or_else(|| {
+            Error::column_not_found(
+                format!(
+                "column index {} out of bounds (row has {} values)",
+                ord,
+                self.values.len()
+            ),
+            )
+        })
+    }
+
+    /// Decodes the column at `index` (zero-based `usize` or `&str` column name)
+    /// into type `T`.
+    pub fn try_get<T: FromValue, I: ColumnIndex>(&self, index: I) -> Result<T> {
+        let ord = index.resolve(self)?;
+        let Some(val) = self.values.get(ord) else {
+            return Err(Error::column_not_found(
+                format!(
+                "column index {} out of bounds (row has {} values)",
+                ord,
+                self.values.len()
+            ),
+            ));
+        };
+        T::from_value(val).map_err(|e| {
+            let cname = if ord < self.columns.len() {
+                self.columns[ord].name.as_str()
+            } else {
+                "?"
+            };
+            Error::decode(
+                format!(
+                "column `{}` (index {}): {}",
+                cname,
+                ord,
+                e.message()
+            ),
+            )
+        })
+    }
+
+    /// Returns `true` if the row contains a column named `name` with an
+    /// accompanying value.
+    pub fn has_column(&self, name: &str) -> bool {
+        for (idx, col) in self.columns.iter().enumerate() {
+            if col.name.as_str() == name && idx < self.values.len() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Maps a database [`Row`] into a typed Fero struct or tuple.
+///
+/// Use `#[derive(db::FromRow)]` on structs to generate this implementation
+/// automatically.
+pub trait FromRow: Sized {
+    /// Decodes `Self` from `row`.
+    fn from_row(row: &Row) -> Result<Self>;
+}
+
+impl FromRow for Row {
+    fn from_row(row: &Row) -> Result<Row> {
+        Ok(row.clone())
+    }
+}
+
+impl<T1: FromValue> FromRow for (T1,) {
+    fn from_row(row: &Row) -> Result<(T1,)> {
+        Ok((row.try_get::<T1, _>(0usize)?,))
+    }
+}
+
+impl<T1: FromValue, T2: FromValue> FromRow for (T1, T2) {
+    fn from_row(row: &Row) -> Result<(T1, T2)> {
+        Ok((row.try_get::<T1, _>(0usize)?, row.try_get::<T2, _>(1usize)?))
+    }
+}
+
+impl<T1: FromValue, T2: FromValue, T3: FromValue> FromRow for (T1, T2, T3) {
+    fn from_row(row: &Row) -> Result<(T1, T2, T3)> {
+        Ok((
+            row.try_get::<T1, _>(0usize)?,
+            row.try_get::<T2, _>(1usize)?,
+            row.try_get::<T3, _>(2usize)?,
+        ))
+    }
+}
+
+impl<T1: FromValue, T2: FromValue, T3: FromValue, T4: FromValue> FromRow for (T1, T2, T3, T4) {
+    fn from_row(row: &Row) -> Result<(T1, T2, T3, T4)> {
+        Ok((
+            row.try_get::<T1, _>(0usize)?,
+            row.try_get::<T2, _>(1usize)?,
+            row.try_get::<T3, _>(2usize)?,
+            row.try_get::<T4, _>(3usize)?,
+        ))
+    }
+}

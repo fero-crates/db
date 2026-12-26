@@ -1,0 +1,215 @@
+// PostgreSQL OID definitions and text-format wire Value encoding/decoding.
+
+use crate::{
+    error::{Error, Result},
+    value::Value,
+};
+
+pub(crate) const OID_BOOL: u32 = 16;
+pub(crate) const OID_BYTEA: u32 = 17;
+pub(crate) const OID_NAME: u32 = 19;
+pub(crate) const OID_INT8: u32 = 20;
+pub(crate) const OID_INT2: u32 = 21;
+pub(crate) const OID_INT4: u32 = 23;
+pub(crate) const OID_TEXT: u32 = 25;
+pub(crate) const OID_JSON: u32 = 114;
+pub(crate) const OID_FLOAT4: u32 = 700;
+pub(crate) const OID_FLOAT8: u32 = 701;
+pub(crate) const OID_BPCHAR: u32 = 1042;
+pub(crate) const OID_VARCHAR: u32 = 1043;
+pub(crate) const OID_DATE: u32 = 1082;
+pub(crate) const OID_TIME: u32 = 1083;
+pub(crate) const OID_TIMESTAMP: u32 = 1114;
+pub(crate) const OID_TIMESTAMPTZ: u32 = 1184;
+pub(crate) const OID_NUMERIC: u32 = 1700;
+pub(crate) const OID_UUID: u32 = 2950;
+pub(crate) const OID_JSONB: u32 = 3802;
+
+pub(crate) fn oid_type_name(oid: u32) -> &'static str {
+    match oid {
+        OID_BOOL => "BOOL",
+        OID_BYTEA => "BYTEA",
+        OID_NAME => "NAME",
+        OID_INT8 => "INT8",
+        OID_INT2 => "INT2",
+        OID_INT4 => "INT4",
+        OID_TEXT => "TEXT",
+        OID_JSON => "JSON",
+        OID_FLOAT4 => "FLOAT4",
+        OID_FLOAT8 => "FLOAT8",
+        OID_BPCHAR => "CHAR",
+        OID_VARCHAR => "VARCHAR",
+        OID_DATE => "DATE",
+        OID_TIME => "TIME",
+        OID_TIMESTAMP => "TIMESTAMP",
+        OID_TIMESTAMPTZ => "TIMESTAMPTZ",
+        OID_NUMERIC => "NUMERIC",
+        OID_UUID => "UUID",
+        OID_JSONB => "JSONB",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Encodes a [`Value`] into a PostgreSQL text-format parameter payload and
+/// optional parameter type OID (`0` lets PostgreSQL infer the type from SQL).
+pub(crate) fn encode_pg_param(val: &Value) -> (u32, Option<Vec<u8>>) {
+    match val {
+        Value::Null => (0, None),
+        Value::Bool(b) => (0, Some(if *b { b"t".to_vec() } else { b"f".to_vec() })),
+        Value::I16(n) => (0, Some(n.to_string().into_bytes())),
+        Value::I32(n) => (0, Some(n.to_string().into_bytes())),
+        Value::I64(n) => (0, Some(n.to_string().into_bytes())),
+        Value::U64(n) => (0, Some(n.to_string().into_bytes())),
+        Value::F32(f) => (0, Some(format_pg_f32(*f).into_bytes())),
+        Value::F64(f) => (0, Some(format_pg_f64(*f).into_bytes())),
+        Value::Text(s) => (0, Some(s.as_bytes().to_vec())),
+        Value::Bytes(b) => (OID_BYTEA, Some(encode_bytea_hex(b.as_slice()).into_bytes())),
+        Value::Json(s) => (0, Some(s.as_bytes().to_vec())),
+        Value::Date(s) => (0, Some(s.as_bytes().to_vec())),
+        Value::Time(s) => (0, Some(s.as_bytes().to_vec())),
+        Value::DateTime(s) => (0, Some(s.as_bytes().to_vec())),
+        Value::TimestampTz(s) => (0, Some(s.as_bytes().to_vec())),
+    }
+}
+
+fn format_pg_f32(f: f32) -> String {
+    if f.is_nan() {
+        "NaN".to_string()
+    } else if f.is_infinite() {
+        if f.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        f.to_string()
+    }
+}
+
+fn format_pg_f64(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".to_string()
+    } else if f.is_infinite() {
+        if f.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        f.to_string()
+    }
+}
+
+/// Decodes a PostgreSQL text-format column payload into a typed [`Value`].
+pub(crate) fn decode_pg_value(oid: u32, raw: Option<&[u8]>) -> Result<Value> {
+    let Some(bytes) = raw else {
+        return Ok(Value::Null);
+    };
+    if oid == OID_BYTEA {
+        return Ok(Value::Bytes(decode_bytea(bytes)?));
+    }
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| Error::decode("PostgreSQL column value is not valid UTF-8"))?;
+    match oid {
+        OID_BOOL => match s {
+            "t" | "true" | "TRUE" | "1" => Ok(Value::Bool(true)),
+            "f" | "false" | "FALSE" | "0" => Ok(Value::Bool(false)),
+            _ => Err(Error::decode(format!("invalid PostgreSQL BOOL `{}`", s))),
+        },
+        OID_INT2 => s
+            .parse::<i16>()
+            .map(Value::I16)
+            .map_err(|_| Error::decode(format!("invalid PostgreSQL INT2 `{}`", s))),
+        OID_INT4 => s
+            .parse::<i32>()
+            .map(Value::I32)
+            .map_err(|_| Error::decode(format!("invalid PostgreSQL INT4 `{}`", s))),
+        OID_INT8 => s
+            .parse::<i64>()
+            .map(Value::I64)
+            .map_err(|_| Error::decode(format!("invalid PostgreSQL INT8 `{}`", s))),
+        OID_FLOAT4 => s
+            .parse::<f32>()
+            .map(Value::F32)
+            .map_err(|_| Error::decode(format!("invalid PostgreSQL FLOAT4 `{}`", s))),
+        OID_FLOAT8 => s
+            .parse::<f64>()
+            .map(Value::F64)
+            .map_err(|_| Error::decode(format!("invalid PostgreSQL FLOAT8 `{}`", s))),
+        OID_JSON | OID_JSONB => Ok(Value::Json(s.to_string())),
+        OID_DATE => Ok(Value::Date(s.to_string())),
+        OID_TIME => Ok(Value::Time(s.to_string())),
+        OID_TIMESTAMP => Ok(Value::DateTime(s.to_string())),
+        OID_TIMESTAMPTZ => Ok(Value::TimestampTz(s.to_string())),
+        _ => Ok(Value::Text(s.to_string())),
+    }
+}
+
+fn encode_bytea_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("\\x");
+    for b in bytes.iter() {
+        out.push(HEX[(*b >> 4) as usize] as char);
+        out.push(HEX[(*b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_bytea(bytes: &[u8]) -> Result<Vec<u8>> {
+    // Hex format: `\x...`
+    if bytes.len() >= 2 && bytes[0] == b'\\' && (bytes[1] == b'x' || bytes[1] == b'X') {
+        let hex = &bytes[2..];
+        if hex.len() % 2 != 0 {
+            return Err(Error::decode("odd-length hex BYTEA payload"));
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut i = 0usize;
+        while i < hex.len() {
+            let hi = hex_nibble(hex[i])?;
+            let lo = hex_nibble(hex[i + 1])?;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        return Ok(out);
+    }
+    // Legacy escape format: `\\` and `\ooo`
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+            } else if i + 3 < bytes.len()
+                && bytes[i + 1] >= b'0'
+                && bytes[i + 1] <= b'3'
+                && bytes[i + 2] >= b'0'
+                && bytes[i + 2] <= b'7'
+                && bytes[i + 3] >= b'0'
+                && bytes[i + 3] <= b'7'
+            {
+                let v = ((bytes[i + 1] - b'0') << 6)
+                    | ((bytes[i + 2] - b'0') << 3)
+                    | (bytes[i + 3] - b'0');
+                out.push(v);
+                i += 4;
+            } else {
+                return Err(Error::decode("invalid escape sequence in BYTEA payload"));
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::decode(format!("invalid hex byte {} in BYTEA", b))),
+    }
+}

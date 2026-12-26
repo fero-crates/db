@@ -1,0 +1,494 @@
+// MySQL HandshakeV10, mysql_native_password, caching_sha2_password, and
+// RSA-OAEP-SHA1 full authentication over non-TLS links.
+
+use base64::prelude::*;
+use crypto::{Digest, der, nat::Modulus, rsa::RsaPublicKey, sha1::Sha1, sha2::Sha256};
+use rand::Rng;
+
+use crate::{
+    error::{Error, ErrorKind, Result},
+    mysql::{
+        MySqlConnectOptions, MySqlTlsMode,
+        wire::{
+            CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF, CLIENT_FOUND_ROWS, CLIENT_LONG_FLAG,
+            CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
+            CLIENT_SSL, CLIENT_TRANSACTIONS, MySqlStream, parse_err_packet, parse_ok_packet,
+        },
+    },
+};
+
+#[derive(Debug)]
+pub(crate) struct HandshakeV10 {
+    pub(crate) connection_id: u32,
+    pub(crate) auth_data: Vec<u8>,
+    pub(crate) capabilities: u32,
+    pub(crate) auth_plugin: String,
+}
+
+pub(crate) fn parse_handshake_v10(payload: &[u8]) -> Result<HandshakeV10> {
+    if payload.is_empty() {
+        return Err(Error::protocol("empty MySQL initial handshake packet"));
+    }
+    if payload[0] == 0xff {
+        return Err(Error::database(parse_err_packet(payload)));
+    }
+    if payload[0] != 10 {
+        return Err(Error::protocol(
+            format!(
+            "unsupported MySQL protocol version {}",
+            payload[0]
+        ),
+        ));
+    }
+    let mut pos = 1usize;
+    while pos < payload.len() && payload[pos] != 0 {
+        pos += 1;
+    }
+    if pos >= payload.len() {
+        return Err(Error::protocol("unterminated MySQL server version"));
+    }
+    pos += 1; // skip NUL
+
+    if pos + 4 + 8 + 1 + 2 > payload.len() {
+        return Err(Error::protocol("truncated MySQL HandshakeV10 header"));
+    }
+    let connection_id = u32::from_le_bytes([
+        payload[pos],
+        payload[pos + 1],
+        payload[pos + 2],
+        payload[pos + 3],
+    ]);
+    pos += 4;
+
+    let mut auth_data = Vec::with_capacity(20);
+    auth_data.extend_from_slice(&payload[pos..pos + 8]);
+    pos += 8;
+    pos += 1; // filler 0x00
+
+    let cap_low = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as u32;
+    pos += 2;
+
+    let mut capabilities = cap_low;
+    let mut auth_plugin = "mysql_native_password".to_string();
+
+    if pos + 1 + 2 + 2 + 1 + 10 <= payload.len() {
+        pos += 1; // character_set
+        pos += 2; // status_flags
+        let cap_high = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as u32;
+        pos += 2;
+        capabilities |= cap_high << 16;
+
+        let auth_data_len = payload[pos] as usize;
+        pos += 1;
+        pos += 10; // reserved zeros
+
+        if (capabilities & CLIENT_SECURE_CONNECTION) != 0 && pos < payload.len() {
+            let part2_len = if auth_data_len > 8 {
+                let n = auth_data_len - 8;
+                if n > 13 { n } else { 13 }
+            } else {
+                13
+            };
+            let take = if pos + part2_len <= payload.len() {
+                part2_len
+            } else {
+                payload.len() - pos
+            };
+            let slice = &payload[pos..pos + take];
+            let trimmed = if slice.last() == Some(&0) {
+                &slice[..slice.len() - 1]
+            } else {
+                slice
+            };
+            auth_data.extend_from_slice(trimmed);
+            pos += take;
+        }
+
+        if (capabilities & CLIENT_PLUGIN_AUTH) != 0 && pos < payload.len() {
+            let start = pos;
+            while pos < payload.len() && payload[pos] != 0 {
+                pos += 1;
+            }
+            if pos > start {
+                auth_plugin = String::from_utf8_lossy(&payload[start..pos]).into_owned();
+            }
+        }
+    }
+
+    Ok(HandshakeV10 {
+        connection_id,
+        auth_data,
+        capabilities,
+        auth_plugin,
+    })
+}
+
+/// Computes `mysql_native_password` scramble response:
+/// `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`.
+pub(crate) fn mysql_native_password_response(password: &str, scramble: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = Sha1::digest(password.as_bytes());
+    let stage2 = Sha1::digest(stage1.as_slice());
+
+    let mut h = Sha1::new();
+    h.update(scramble);
+    h.update(stage2.as_slice());
+    let stage3 = h.finalize();
+
+    let mut out = Vec::with_capacity(stage1.len());
+    for i in 0..stage1.len() {
+        out.push(stage1[i] ^ stage3[i]);
+    }
+    out
+}
+
+/// Computes `caching_sha2_password` fast-auth scramble response:
+/// `XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || scramble))`.
+pub(crate) fn caching_sha2_password_response(password: &str, scramble: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = Sha256::digest(password.as_bytes());
+    let stage2 = Sha256::digest(stage1.as_slice());
+
+    let mut h = Sha256::new();
+    h.update(stage2.as_slice());
+    h.update(scramble);
+    let stage3 = h.finalize();
+
+    let mut out = Vec::with_capacity(stage1.len());
+    for i in 0..stage1.len() {
+        out.push(stage1[i] ^ stage3[i]);
+    }
+    out
+}
+
+/// Encrypts `(password || 0x00) XOR repeating(scramble)` with the server's
+/// PEM-encoded RSA public key using RFC 8017 RSAES-OAEP (SHA-1 + MGF1-SHA1).
+pub(crate) fn rsa_oaep_sha1_encrypt_password(
+    pem_bytes: &[u8],
+    password: &str,
+    scramble: &[u8],
+) -> Result<Vec<u8>> {
+    let mut plain = Vec::with_capacity(password.len() + 1);
+    plain.extend_from_slice(password.as_bytes());
+    plain.push(0);
+    if !scramble.is_empty() {
+        for i in 0..plain.len() {
+            plain[i] ^= scramble[i % scramble.len()];
+        }
+    }
+
+    let pub_key = parse_rsa_pem_public_key(pem_bytes)?;
+    let k = pub_key.size();
+    let h_len = 20usize; // SHA-1 digest size
+    if plain.len() + 2 * h_len + 2 > k {
+        return Err(Error::authentication(
+            "password too long for MySQL server RSA key",
+        ));
+    }
+
+    let l_hash = Sha1::digest(b"");
+    let ps_len = k - plain.len() - 2 * h_len - 2;
+    let mut db = Vec::with_capacity(k - h_len - 1);
+    db.extend_from_slice(l_hash.as_slice());
+    db.resize(db.len() + ps_len, 0u8);
+    db.push(0x01);
+    db.extend_from_slice(plain.as_slice());
+
+    let mut seed = [0u8; 20];
+    let mut rng = rand::rng();
+    rng.fill(&mut seed);
+
+    let db_mask = mgf1_sha1(&seed, db.len());
+    let mut masked_db = Vec::with_capacity(db.len());
+    for i in 0..db.len() {
+        masked_db.push(db[i] ^ db_mask[i]);
+    }
+    let seed_mask = mgf1_sha1(masked_db.as_slice(), h_len);
+    let mut masked_seed = [0u8; 20];
+    for i in 0..h_len {
+        masked_seed[i] = seed[i] ^ seed_mask[i];
+    }
+
+    let mut em = Vec::with_capacity(k);
+    em.push(0x00);
+    em.extend_from_slice(&masked_seed);
+    em.extend_from_slice(masked_db.as_slice());
+
+    let modulus = Modulus::new(pub_key.n());
+    let Some(m) = modulus.from_be(em.as_slice()) else {
+        return Err(Error::authentication(
+            "RSA-OAEP message out of modulus range",
+        ));
+    };
+    let c = modulus.pow(m.as_slice(), pub_key.e());
+    Ok(modulus.to_be(c.as_slice()))
+}
+
+fn mgf1_sha1(seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut h = Sha1::new();
+        h.update(seed);
+        h.update(&counter.to_be_bytes());
+        let block = h.finalize();
+        let need = len - out.len();
+        let take = if need < block.len() {
+            need
+        } else {
+            block.len()
+        };
+        out.extend_from_slice(&block[..take]);
+        counter += 1;
+    }
+    out
+}
+
+fn parse_rsa_pem_public_key(pem_bytes: &[u8]) -> Result<RsaPublicKey> {
+    let pem_str = std::str::from_utf8(pem_bytes)
+        .map_err(|_| Error::authentication("MySQL RSA public key is not valid UTF-8 PEM"))?;
+    let mut b64 = String::new();
+    for line in pem_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("-----") {
+            continue;
+        }
+        b64.push_str(trimmed);
+    }
+    let der_bytes = BASE64_STANDARD
+        .decode(b64.as_str())
+        .map_err(|_| Error::authentication("invalid base64 in MySQL RSA public key PEM"))?;
+
+    // Try SubjectPublicKeyInfo (BEGIN PUBLIC KEY) first
+    let mut r = der::Reader::new(der_bytes.as_slice());
+    if let Some(mut spki) = r.read_nested(der::SEQUENCE) {
+        if spki.read(der::SEQUENCE).is_some() {
+            if let Some(pkcs1_bits) = spki.read_bytes_bit_string() {
+                if let Ok(pk) = RsaPublicKey::from_pkcs1_der(pkcs1_bits) {
+                    return Ok(pk);
+                }
+            }
+        }
+    }
+    // Fallback to raw PKCS#1 (BEGIN RSA PUBLIC KEY)
+    RsaPublicKey::from_pkcs1_der(der_bytes.as_slice())
+        .map_err(|_| Error::authentication("failed to parse MySQL RSA public key DER"))
+}
+
+/// Runs the full MySQL connection handshake (optional TLS upgrade + plugin auth)
+/// and returns `(stream, connection_id, negotiated_capabilities, status_flags)`.
+pub(crate) async fn perform_handshake(
+    mut stream: MySqlStream,
+    options: &MySqlConnectOptions,
+) -> Result<(MySqlStream, u32, u32, u16)> {
+    let init_pkt = stream.read_packet().await?;
+    let hs = parse_handshake_v10(init_pkt.as_slice())?;
+
+    let mut caps: u32 = CLIENT_LONG_PASSWORD
+        | CLIENT_FOUND_ROWS
+        | CLIENT_LONG_FLAG
+        | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_DEPRECATE_EOF;
+
+    if !options.get_database().is_empty() {
+        caps |= CLIENT_CONNECT_WITH_DB;
+    }
+
+    let want_tls = options.get_tls_mode() != MySqlTlsMode::Disable;
+    let server_supports_tls = (hs.capabilities & CLIENT_SSL) != 0;
+    let use_tls = if want_tls {
+        if server_supports_tls {
+            true
+        } else if options.get_tls_mode() == MySqlTlsMode::Prefer {
+            false
+        } else {
+            return Err(Error::new(
+                ErrorKind::Tls,
+                "MySQL server does not support TLS, but TLS is required",
+            ));
+        }
+    } else {
+        false
+    };
+
+    if use_tls {
+        caps |= CLIENT_SSL;
+    }
+    caps &= hs.capabilities | CLIENT_FOUND_ROWS | CLIENT_CONNECT_WITH_DB | CLIENT_LONG_FLAG;
+
+    // Charset 45 = utf8mb4_general_ci
+    let charset: u8 = 45;
+
+    if use_tls {
+        let mut ssl_req = Vec::with_capacity(32);
+        ssl_req.extend_from_slice(&caps.to_le_bytes());
+        ssl_req.extend_from_slice(&(0x0100_0000u32).to_le_bytes()); // max packet 16 MiB
+        ssl_req.push(charset);
+        ssl_req.resize(32, 0u8);
+        stream.write_packet(ssl_req.as_slice()).await?;
+        let sni = options
+            .get_host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        stream = stream.upgrade_tls(sni, options.get_tls_mode()).await?;
+    }
+
+    let mut active_plugin = hs.auth_plugin.clone();
+    let mut scramble = hs.auth_data.clone();
+    let auth_resp = compute_plugin_response(
+        active_plugin.as_str(),
+        options.get_password(),
+        scramble.as_slice(),
+    )?;
+
+    let mut resp = Vec::with_capacity(128);
+    resp.extend_from_slice(&caps.to_le_bytes());
+    resp.extend_from_slice(&(0x0100_0000u32).to_le_bytes());
+    resp.push(charset);
+    resp.resize(resp.len() + 23, 0u8);
+    resp.extend_from_slice(options.get_username().as_bytes());
+    resp.push(0);
+
+    if auth_resp.len() > 255 {
+        return Err(Error::configuration(
+            "MySQL authentication response exceeds 255 bytes",
+        ));
+    }
+    // Length-prefixed auth response (CLIENT_SECURE_CONNECTION)
+    resp.push(auth_resp.len() as u8);
+    resp.extend_from_slice(auth_resp.as_slice());
+
+    if (caps & CLIENT_CONNECT_WITH_DB) != 0 {
+        resp.extend_from_slice(options.get_database().as_bytes());
+        resp.push(0);
+    }
+    if (caps & CLIENT_PLUGIN_AUTH) != 0 {
+        resp.extend_from_slice(active_plugin.as_bytes());
+        resp.push(0);
+    }
+
+    stream.write_packet(resp.as_slice()).await?;
+
+    // Process authentication response loop
+    loop {
+        let pkt = stream.read_packet().await?;
+        if pkt.is_empty() {
+            return Err(Error::protocol("empty packet during MySQL authentication"));
+        }
+        match pkt[0] {
+            0x00 => {
+                let ok = parse_ok_packet(pkt.as_slice())?;
+                return Ok((stream, hs.connection_id, caps, ok.status_flags));
+            }
+            0xff => return Err(Error::database(parse_err_packet(pkt.as_slice()))),
+            0xfe => {
+                // AuthSwitchRequest
+                let mut pos = 1usize;
+                let name_start = pos;
+                while pos < pkt.len() && pkt[pos] != 0 {
+                    pos += 1;
+                }
+                active_plugin = String::from_utf8_lossy(&pkt[name_start..pos]).into_owned();
+                if pos < pkt.len() {
+                    pos += 1;
+                }
+                let raw_data = &pkt[pos..];
+                scramble = if raw_data.last() == Some(&0) {
+                    raw_data[..raw_data.len() - 1].to_vec()
+                } else {
+                    raw_data.to_vec()
+                };
+                let reply = compute_plugin_response(
+                    active_plugin.as_str(),
+                    options.get_password(),
+                    scramble.as_slice(),
+                )?;
+                stream.write_packet(reply.as_slice()).await?;
+            }
+            0x01 => {
+                // AuthMoreData (caching_sha2_password)
+                if pkt.len() < 2 {
+                    return Err(Error::protocol("truncated MySQL AuthMoreData packet"));
+                }
+                match pkt[1] {
+                    0x03 => {
+                        // Fast auth succeeded; next packet is OK
+                    }
+                    0x04 => {
+                        // Full authentication required
+                        if stream.is_tls() {
+                            let mut pw = options.get_password().as_bytes().to_vec();
+                            pw.push(0);
+                            stream.write_packet(pw.as_slice()).await?;
+                        } else {
+                            // Request RSA public key from server
+                            stream.write_packet(&[0x02]).await?;
+                            let key_pkt = stream.read_packet().await?;
+                            if key_pkt.is_empty() {
+                                return Err(Error::protocol("empty RSA key packet from MySQL"));
+                            }
+                            if key_pkt[0] == 0xff {
+                                return Err(Error::database(parse_err_packet(key_pkt.as_slice())));
+                            }
+                            if key_pkt[0] != 0x01 {
+                                return Err(Error::protocol(
+                                    format!(
+                                    "unexpected packet 0x{:02x} while awaiting MySQL RSA key",
+                                    key_pkt[0]
+                                ),
+                                ));
+                            }
+                            let encrypted = rsa_oaep_sha1_encrypt_password(
+                                &key_pkt[1..],
+                                options.get_password(),
+                                scramble.as_slice(),
+                            )?;
+                            stream.write_packet(encrypted.as_slice()).await?;
+                        }
+                    }
+                    other => {
+                        return Err(Error::authentication(
+                            format!(
+                            "unexpected MySQL AuthMoreData status 0x{:02x}",
+                            other
+                        ),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(Error::protocol(
+                    format!(
+                    "unexpected MySQL auth packet header 0x{:02x}",
+                    other
+                ),
+                ));
+            }
+        }
+    }
+}
+
+fn compute_plugin_response(plugin: &str, password: &str, scramble: &[u8]) -> Result<Vec<u8>> {
+    match plugin {
+        "mysql_native_password" => Ok(mysql_native_password_response(password, scramble)),
+        "caching_sha2_password" => Ok(caching_sha2_password_response(password, scramble)),
+        "mysql_clear_password" => {
+            let mut out = password.as_bytes().to_vec();
+            out.push(0);
+            Ok(out)
+        }
+        other => Err(Error::authentication(
+            format!(
+            "unsupported MySQL authentication plugin `{}`",
+            other
+        ),
+        )),
+    }
+}

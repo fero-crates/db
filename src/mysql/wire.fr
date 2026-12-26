@@ -1,0 +1,390 @@
+// MySQL 4.1+/8.x packet framing, length-encoded primitives, and OK/ERR/EOF
+// packet parsers.
+
+use std::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+use tls::{TlsConnector, TlsStream};
+
+use crate::{
+    error::{DatabaseError, Error, Result},
+    mysql::MySqlTlsMode,
+};
+
+pub(crate) const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+pub(crate) const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+pub(crate) const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+pub(crate) const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+pub(crate) const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+pub(crate) const CLIENT_SSL: u32 = 0x0000_0800;
+pub(crate) const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+pub(crate) const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+pub(crate) const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+pub(crate) const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+
+pub(crate) const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
+pub(crate) const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
+pub(crate) const BINARY_CHARSET: u16 = 63;
+
+const MAX_PACKET_PAYLOAD: usize = 0x00ff_ffff;
+const MAX_TOTAL_PACKET: usize = 64 * 1024 * 1024;
+
+pub(crate) enum MySqlTransport {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl MySqlTransport {
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let res = match self {
+            MySqlTransport::Plain(s) => s.read(buf).await,
+            MySqlTransport::Tls(s) => s.read(buf).await,
+        };
+        res.map_err(Error::from)
+    }
+
+    async fn write_all_raw(&mut self, data: &[u8]) -> Result<()> {
+        let res = match self {
+            MySqlTransport::Plain(s) => s.write_all(data).await,
+            MySqlTransport::Tls(s) => s.write_all(data).await,
+        };
+        res.map_err(Error::from)
+    }
+
+    async fn flush_raw(&mut self) -> Result<()> {
+        let res = match self {
+            MySqlTransport::Plain(s) => s.flush().await,
+            MySqlTransport::Tls(s) => s.flush().await,
+        };
+        res.map_err(Error::from)
+    }
+}
+
+/// Buffered MySQL packet stream tracking sequence numbers and TLS state.
+pub(crate) struct MySqlStream {
+    transport: MySqlTransport,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    seq_id: u8,
+}
+
+impl MySqlStream {
+    pub(crate) fn plain(tcp: TcpStream) -> MySqlStream {
+        MySqlStream {
+            transport: MySqlTransport::Plain(tcp),
+            read_buf: Vec::with_capacity(8192),
+            read_pos: 0,
+            seq_id: 0,
+        }
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        match self.transport {
+            MySqlTransport::Tls(_) => true,
+            MySqlTransport::Plain(_) => false,
+        }
+    }
+
+    pub(crate) fn reset_seq(&mut self) {
+        self.seq_id = 0;
+    }
+
+    pub(crate) async fn upgrade_tls(self, host: &str, mode: MySqlTlsMode) -> Result<MySqlStream> {
+        let MySqlTransport::Plain(tcp) = self.transport else {
+            return Ok(self);
+        };
+        let mut builder = TlsConnector::builder();
+        match mode {
+            MySqlTlsMode::Prefer | MySqlTlsMode::Require => {
+                builder.danger_accept_invalid_certs(true);
+                builder.danger_accept_invalid_hostnames(true);
+            }
+            MySqlTlsMode::VerifyCa => {
+                builder.danger_accept_invalid_hostnames(true);
+            }
+            MySqlTlsMode::VerifyFull | MySqlTlsMode::Disable => {}
+        }
+        let connector = builder.build()?;
+        let tls_stream = connector.connect(host, tcp).await?;
+        Ok(MySqlStream {
+            transport: MySqlTransport::Tls(Box::new(tls_stream)),
+            read_buf: Vec::with_capacity(8192),
+            read_pos: 0,
+            seq_id: self.seq_id,
+        })
+    }
+
+    async fn ensure_bytes(&mut self, needed: usize) -> Result<()> {
+        if self.read_buf.len() - self.read_pos >= needed {
+            return Ok(());
+        }
+        if self.read_pos > 0 {
+            let remaining = self.read_buf.len() - self.read_pos;
+            if remaining == 0 {
+                self.read_buf.clear();
+            } else {
+                self.read_buf.copy_within(self.read_pos.., 0);
+                self.read_buf.truncate(remaining);
+            }
+            self.read_pos = 0;
+        }
+        let mut tmp = [0u8; 8192];
+        while self.read_buf.len() < needed {
+            let n = self.transport.read_chunk(&mut tmp).await?;
+            if n == 0 {
+                return Err(Error::protocol(
+                    "MySQL server closed connection unexpectedly",
+                ));
+            }
+            self.read_buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(())
+    }
+
+    /// Reads one complete MySQL packet (reassembling `>= 16 MiB` multi-packets).
+    pub(crate) async fn read_packet(&mut self) -> Result<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            self.ensure_bytes(4).await?;
+            let b0 = self.read_buf[self.read_pos] as usize;
+            let b1 = self.read_buf[self.read_pos + 1] as usize;
+            let b2 = self.read_buf[self.read_pos + 2] as usize;
+            let seq = self.read_buf[self.read_pos + 3];
+            self.read_pos += 4;
+            self.seq_id = seq.wrapping_add(1);
+
+            let chunk_len = b0 | (b1 << 8) | (b2 << 16);
+            if out.len() + chunk_len > MAX_TOTAL_PACKET {
+                return Err(Error::protocol(
+                    format!(
+                    "MySQL packet too large: {} bytes",
+                    out.len() + chunk_len
+                ),
+                ));
+            }
+            self.ensure_bytes(chunk_len).await?;
+            out.extend_from_slice(&self.read_buf[self.read_pos..self.read_pos + chunk_len]);
+            self.read_pos += chunk_len;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            if chunk_len < MAX_PACKET_PAYLOAD {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Writes a MySQL packet (splitting at 16 MiB boundaries) and flushes.
+    pub(crate) async fn write_packet(&mut self, payload: &[u8]) -> Result<()> {
+        let mut offset = 0usize;
+        loop {
+            let remaining = payload.len() - offset;
+            let chunk = if remaining > MAX_PACKET_PAYLOAD {
+                MAX_PACKET_PAYLOAD
+            } else {
+                remaining
+            };
+            let hdr = [
+                (chunk & 0xff) as u8,
+                ((chunk >> 8) & 0xff) as u8,
+                ((chunk >> 16) & 0xff) as u8,
+                self.seq_id,
+            ];
+            self.seq_id = self.seq_id.wrapping_add(1);
+            self.transport.write_all_raw(&hdr).await?;
+            if chunk > 0 {
+                self.transport
+                    .write_all_raw(&payload[offset..offset + chunk])
+                    .await?;
+            }
+            offset += chunk;
+            if chunk < MAX_PACKET_PAYLOAD {
+                break;
+            }
+        }
+        self.transport.flush_raw().await
+    }
+}
+
+// --- Length-encoded helpers -------------------------------------------------
+
+pub(crate) fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64> {
+    if *pos >= data.len() {
+        return Err(Error::protocol("truncated MySQL length-encoded integer"));
+    }
+    let first = data[*pos];
+    *pos += 1;
+    match first {
+        0x00..=0xfa => Ok(first as u64),
+        0xfb => Err(Error::protocol(
+            "unexpected MySQL 0xfb (NULL/LOCAL INFILE) marker in length-encoded integer",
+        )),
+        0xfc => {
+            if *pos + 2 > data.len() {
+                return Err(Error::protocol("truncated 2-byte MySQL lenenc int"));
+            }
+            let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as u64;
+            *pos += 2;
+            Ok(v)
+        }
+        0xfd => {
+            if *pos + 3 > data.len() {
+                return Err(Error::protocol("truncated 3-byte MySQL lenenc int"));
+            }
+            let v = (data[*pos] as u64)
+                | ((data[*pos + 1] as u64) << 8)
+                | ((data[*pos + 2] as u64) << 16);
+            *pos += 3;
+            Ok(v)
+        }
+        0xfe => {
+            if *pos + 8 > data.len() {
+                return Err(Error::protocol("truncated 8-byte MySQL lenenc int"));
+            }
+            let v = u64::from_le_bytes([
+                data[*pos],
+                data[*pos + 1],
+                data[*pos + 2],
+                data[*pos + 3],
+                data[*pos + 4],
+                data[*pos + 5],
+                data[*pos + 6],
+                data[*pos + 7],
+            ]);
+            *pos += 8;
+            Ok(v)
+        }
+        0xff => Err(Error::protocol("invalid MySQL lenenc int marker 0xff")),
+    }
+}
+
+pub(crate) fn write_lenenc_int(out: &mut Vec<u8>, v: u64) {
+    if v < 0xfb {
+        out.push(v as u8);
+    } else if v < 0x1_0000 {
+        out.push(0xfc);
+        out.extend_from_slice(&(v as u16).to_le_bytes());
+    } else if v < 0x100_0000 {
+        out.push(0xfd);
+        out.push((v & 0xff) as u8);
+        out.push(((v >> 8) & 0xff) as u8);
+        out.push(((v >> 16) & 0xff) as u8);
+    } else {
+        out.push(0xfe);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+pub(crate) fn read_lenenc_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = read_lenenc_int(data, pos)? as usize;
+    if *pos + len > data.len() {
+        return Err(Error::protocol("truncated MySQL length-encoded bytes"));
+    }
+    let slice = &data[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
+}
+
+pub(crate) fn write_lenenc_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_lenenc_int(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+// --- Common response packet parsers -----------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OkPacket {
+    pub(crate) affected_rows: u64,
+    pub(crate) last_insert_id: u64,
+    pub(crate) status_flags: u16,
+}
+
+pub(crate) fn parse_ok_packet(payload: &[u8]) -> Result<OkPacket> {
+    if payload.is_empty() || (payload[0] != 0x00 && payload[0] != 0xfe) {
+        return Err(Error::protocol("expected MySQL OK packet"));
+    }
+    let mut pos = 1usize;
+    let affected_rows = read_lenenc_int(payload, &mut pos)?;
+    let last_insert_id = read_lenenc_int(payload, &mut pos)?;
+    let status_flags = if pos + 2 <= payload.len() {
+        u16::from_le_bytes([payload[pos], payload[pos + 1]])
+    } else {
+        0
+    };
+    Ok(OkPacket {
+        affected_rows,
+        last_insert_id,
+        status_flags,
+    })
+}
+
+pub(crate) fn parse_err_packet(payload: &[u8]) -> DatabaseError {
+    if payload.len() < 3 || payload[0] != 0xff {
+        return DatabaseError {
+            code: None,
+            message: "malformed MySQL ERR packet".to_string(),
+            detail: None,
+            constraint: None,
+        };
+    }
+    let err_num = u16::from_le_bytes([payload[1], payload[2]]);
+    let mut pos = 3usize;
+    let mut sql_state: Option<String> = None;
+    if pos < payload.len() && payload[pos] == b'#' && pos + 6 <= payload.len() {
+        sql_state = Some(String::from_utf8_lossy(&payload[pos + 1..pos + 6]).into_owned());
+        pos += 6;
+    }
+    let msg = if pos <= payload.len() {
+        String::from_utf8_lossy(&payload[pos..]).into_owned()
+    } else {
+        String::new()
+    };
+    DatabaseError {
+        code: Some(err_num.to_string()),
+        message: msg,
+        detail: sql_state,
+        constraint: None,
+    }
+}
+
+pub(crate) fn is_eof_packet(payload: &[u8]) -> bool {
+    !payload.is_empty() && payload[0] == 0xfe && payload.len() < 9
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MySqlColumnDef {
+    pub(crate) name: String,
+    pub(crate) charset: u16,
+    pub(crate) col_type: u8,
+    pub(crate) flags: u16,
+}
+
+pub(crate) fn parse_column_def(payload: &[u8]) -> Result<MySqlColumnDef> {
+    let mut pos = 0usize;
+    let _catalog = read_lenenc_bytes(payload, &mut pos)?;
+    let _schema = read_lenenc_bytes(payload, &mut pos)?;
+    let _table = read_lenenc_bytes(payload, &mut pos)?;
+    let _org_table = read_lenenc_bytes(payload, &mut pos)?;
+    let name_bytes = read_lenenc_bytes(payload, &mut pos)?;
+    let name = String::from_utf8_lossy(name_bytes).into_owned();
+    let _org_name = read_lenenc_bytes(payload, &mut pos)?;
+
+    // Fixed-length fields marker (0x0c) + charset(2) + column_len(4) + type(1) + flags(2) +
+    // decimals(1)
+    let fixed_len = read_lenenc_int(payload, &mut pos)? as usize;
+    if fixed_len < 10 || pos + 10 > payload.len() {
+        return Err(Error::protocol("truncated MySQL ColumnDefinition41"));
+    }
+    let charset = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
+    let col_type = payload[pos + 6];
+    let flags = u16::from_le_bytes([payload[pos + 7], payload[pos + 8]]);
+    Ok(MySqlColumnDef {
+        name,
+        charset,
+        col_type,
+        flags,
+    })
+}

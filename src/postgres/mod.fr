@@ -1,0 +1,888 @@
+// Pure-Fero asynchronous PostgreSQL driver (Wire Protocol v3).
+
+pub(crate) mod auth;
+pub(crate) mod types;
+pub(crate) mod wire;
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::{self, Debug, Formatter},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Arc,
+};
+
+use tls::TlsConnector;
+use url::{Url, percent_encoding::percent_decode_str};
+
+use crate::{
+    error::{Error, Result},
+    pool::{ConnOpener, Pool, PoolConn, PoolConnection, PoolOptions, PoolStats, Transaction},
+    postgres::{
+        auth::handle_auth,
+        types::{decode_pg_value, encode_pg_param, oid_type_name},
+        wire::{
+            PgColumnDesc, PgStream, encode_bind, encode_close, encode_describe, encode_execute,
+            encode_parse, encode_simple_query, encode_ssl_request, encode_startup, encode_sync,
+            encode_terminate, parse_command_complete_rows, parse_data_row, parse_error_response,
+            parse_row_description,
+        },
+    },
+    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    rebind::Dialect,
+    value::{Column, Row, Value},
+};
+
+/// TLS negotiation and certificate verification mode for PostgreSQL connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PgTlsMode {
+    /// Never negotiate TLS; always use plain TCP.
+    Disable,
+    /// Attempt TLS via `SSLRequest`; fall back to plain TCP if the server
+    /// refuses (`'N'`). Does not verify server certificates.
+    Prefer,
+    /// Require TLS encryption; fail if the server refuses. Does not verify
+    /// server certificates (matches libpq `sslmode=require`).
+    Require,
+    /// Require TLS and verify the server certificate chain against trusted CAs,
+    /// without hostname verification (`sslmode=verify-ca`).
+    VerifyCa,
+    /// Require TLS and verify both the CA chain and server hostname
+    /// (`sslmode=verify-full`).
+    VerifyFull,
+}
+
+impl Default for PgTlsMode {
+    fn default() -> PgTlsMode {
+        PgTlsMode::Prefer
+    }
+}
+
+/// Connection parameters for opening a [`PgConnection`] or [`PgPool`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PgConnectOptions {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    database: String,
+    tls_mode: PgTlsMode,
+    application_name: Option<String>,
+    statement_cache_capacity: usize,
+}
+
+impl Debug for PgConnectOptions {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("PgConnectOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("database", &self.database)
+            .field("tls_mode", &self.tls_mode)
+            .field("application_name", &self.application_name)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish()
+    }
+}
+
+impl Default for PgConnectOptions {
+    fn default() -> PgConnectOptions {
+        PgConnectOptions::new()
+    }
+}
+
+impl PgConnectOptions {
+    /// Returns default PostgreSQL options (`127.0.0.1:5432`, user `postgres`,
+    /// database `postgres`, `PgTlsMode::Prefer`).
+    pub fn new() -> PgConnectOptions {
+        PgConnectOptions {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            username: "postgres".to_string(),
+            password: String::new(),
+            database: "postgres".to_string(),
+            tls_mode: PgTlsMode::Prefer,
+            application_name: Some("fero-db".to_string()),
+            statement_cache_capacity: 128,
+        }
+    }
+
+    /// Parses a PostgreSQL connection URL such as
+    /// `postgres://user:pass@localhost:5432/mydb?sslmode=disable`.
+    pub fn from_url(url_str: &str) -> Result<PgConnectOptions> {
+        let parsed = Url::parse(url_str)?;
+        let scheme = parsed.scheme();
+        if scheme != "postgres" && scheme != "postgresql" {
+            return Err(Error::configuration(
+                format!(
+                "expected postgres:// or postgresql:// URL scheme, got `{}://`",
+                scheme
+            ),
+            ));
+        }
+        let mut opts = PgConnectOptions::new();
+        if let Some(h) = parsed.host_str() {
+            opts.host = strip_ipv6_brackets(h).to_string();
+        }
+        if let Some(p) = parsed.port() {
+            opts.port = p;
+        }
+        if !parsed.username().is_empty() {
+            opts.username = percent_decode(parsed.username());
+        }
+        if let Some(pw) = parsed.password() {
+            opts.password = percent_decode(pw);
+        }
+        let path = parsed.path().trim_start_matches('/');
+        if !path.is_empty() {
+            opts.database = percent_decode(path);
+        } else {
+            opts.database = opts.username.clone();
+        }
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "sslmode" => {
+                    opts.tls_mode = match v.as_ref() {
+                        "disable" => PgTlsMode::Disable,
+                        "prefer" => PgTlsMode::Prefer,
+                        "require" => PgTlsMode::Require,
+                        "verify-ca" => PgTlsMode::VerifyCa,
+                        "verify-full" => PgTlsMode::VerifyFull,
+                        other => {
+                            return Err(Error::configuration(
+                                format!(
+                                "invalid PostgreSQL sslmode `{}`",
+                                other
+                            ),
+                            ));
+                        }
+                    };
+                }
+                "application_name" => opts.application_name = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        Ok(opts)
+    }
+
+    /// Sets the target hostname or IP address.
+    pub fn host<S: Into<String>>(mut self, host: S) -> PgConnectOptions {
+        let h = host.into();
+        self.host = strip_ipv6_brackets(h.as_str()).to_string();
+        self
+    }
+
+    /// Sets the target TCP port (default `5432`).
+    pub fn port(mut self, port: u16) -> PgConnectOptions {
+        self.port = port;
+        self
+    }
+
+    /// Sets the PostgreSQL role/username.
+    pub fn username<S: Into<String>>(mut self, user: S) -> PgConnectOptions {
+        self.username = user.into();
+        self
+    }
+
+    /// Sets the authentication password.
+    pub fn password<S: Into<String>>(mut self, password: S) -> PgConnectOptions {
+        self.password = password.into();
+        self
+    }
+
+    /// Sets the target database name.
+    pub fn database<S: Into<String>>(mut self, database: S) -> PgConnectOptions {
+        self.database = database.into();
+        self
+    }
+
+    /// Sets the TLS mode (default [`PgTlsMode::Prefer`]).
+    pub fn tls_mode(mut self, mode: PgTlsMode) -> PgConnectOptions {
+        self.tls_mode = mode;
+        self
+    }
+
+    /// Sets the `application_name` startup parameter.
+    pub fn application_name<S: Into<String>>(mut self, name: S) -> PgConnectOptions {
+        self.application_name = Some(name.into());
+        self
+    }
+
+    /// Sets the per-connection prepared statement cache capacity (0 disables caching).
+    pub fn statement_cache_capacity(mut self, cap: usize) -> PgConnectOptions {
+        self.statement_cache_capacity = cap;
+        self
+    }
+
+    /// Returns the configured host.
+    pub fn get_host(&self) -> &str {
+        self.host.as_str()
+    }
+
+    /// Returns the configured port.
+    pub fn get_port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns the configured username.
+    pub fn get_username(&self) -> &str {
+        self.username.as_str()
+    }
+
+    /// Returns the configured database name.
+    pub fn get_database(&self) -> &str {
+        self.database.as_str()
+    }
+
+    /// Returns the configured TLS mode.
+    pub fn get_tls_mode(&self) -> PgTlsMode {
+        self.tls_mode
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    }
+}
+
+fn format_tcp_addr(host: &str, port: u16) -> String {
+    let bare = strip_ipv6_brackets(host);
+    if bare.contains(':') {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", bare, port)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StmtKey {
+    sql: String,
+    param_oids: Vec<u32>,
+}
+
+#[derive(Clone)]
+struct CachedStatement {
+    name: String,
+    descs: Vec<PgColumnDesc>,
+    columns: Arc<Vec<Column>>,
+}
+
+/// A single asynchronous PostgreSQL wire-protocol v3 connection.
+pub struct PgConnection {
+    stream: PgStream,
+    dirty: bool,
+    tx_status: u8,
+    stmt_cache: HashMap<StmtKey, CachedStatement>,
+    stmt_order: VecDeque<StmtKey>,
+    stmt_cap: usize,
+    next_stmt_id: u64,
+    process_id: i32,
+    secret_key: i32,
+}
+
+impl PgConnection {
+    /// Opens and authenticates a standalone PostgreSQL connection.
+    pub async fn connect_with(options: &PgConnectOptions) -> Result<PgConnection> {
+        let addr = format_tcp_addr(options.host.as_str(), options.port);
+        let tcp = TcpStream::connect(addr.as_str()).await?;
+        let _ = tcp.set_nodelay(true);
+
+        let mut stream = negotiate_tls(tcp, options).await?;
+
+        let startup = encode_startup(
+            options.username.as_str(),
+            options.database.as_str(),
+            options.application_name.as_deref(),
+        )?;
+        stream.write_all(startup.as_slice()).await?;
+        stream.flush().await?;
+
+        let mut conn = PgConnection {
+            stream,
+            dirty: false,
+            tx_status: b'I',
+            stmt_cache: HashMap::new(),
+            stmt_order: VecDeque::new(),
+            stmt_cap: options.statement_cache_capacity,
+            next_stmt_id: 1,
+            process_id: 0,
+            secret_key: 0,
+        };
+
+        loop {
+            let (tag, payload) = conn.stream.read_message().await?;
+            match tag {
+                b'R' => {
+                    handle_auth(
+                        &mut conn.stream,
+                        payload.as_slice(),
+                        options.username.as_str(),
+                        options.password.as_str(),
+                    )
+                    .await?;
+                }
+                b'K' => {
+                    if payload.len() >= 8 {
+                        conn.process_id =
+                            i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        conn.secret_key =
+                            i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                    }
+                }
+                b'S' | b'N' | b'A' => {}
+                b'Z' => {
+                    conn.tx_status = if !payload.is_empty() {
+                        payload[0]
+                    } else {
+                        b'I'
+                    };
+                    return Ok(conn);
+                }
+                b'E' => return Err(Error::database(parse_error_response(payload.as_slice()))),
+                other => {
+                    return Err(Error::protocol(
+                        format!(
+                        "unexpected PostgreSQL message '{}' during startup",
+                        other as char
+                    ),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Returns the backend process ID assigned by PostgreSQL during startup.
+    pub fn process_id(&self) -> i32 {
+        self.process_id
+    }
+
+    /// Returns the backend cancellation secret key assigned during startup.
+    pub fn secret_key(&self) -> i32 {
+        self.secret_key
+    }
+
+    /// Verifies that the connection is still responsive.
+    pub async fn ping(&mut self) -> Result<()> {
+        let _ = self.run_simple("").await?;
+        Ok(())
+    }
+
+    /// Sends a graceful `Terminate` (`'X'`) message to the server.
+    pub async fn close(mut self) -> Result<()> {
+        let term = encode_terminate();
+        self.stream.write_all(&term).await?;
+        self.stream.flush().await
+    }
+
+    async fn run_simple(&mut self, sql: &str) -> Result<(Vec<Row>, u64)> {
+        let msg = encode_simple_query(sql)?;
+        // Mark dirty before any wire I/O so future cancellation mid-flight never
+        // returns a half-read stream to the pool.
+        self.dirty = true;
+        self.stream.write_all(msg.as_slice()).await?;
+        self.stream.flush().await?;
+
+        let mut descs: Vec<PgColumnDesc> = Vec::new();
+        let mut columns: Arc<Vec<Column>> = Arc::new(Vec::new());
+        let mut rows: Vec<Row> = Vec::new();
+        let mut rows_affected: u64 = 0;
+        let mut pending_err: Option<Error> = None;
+
+        loop {
+            let (tag, payload) = self.stream.read_message().await?;
+            match tag {
+                b'T' => match parse_row_description(payload.as_slice()) {
+                    Ok(d) => {
+                        columns = Arc::new(build_columns(d.as_slice()));
+                        descs = d;
+                    }
+                    Err(e) => {
+                        if pending_err.is_none() {
+                            pending_err = Some(e);
+                        }
+                    }
+                },
+                b'D' => {
+                    if pending_err.is_none() {
+                        match parse_data_row(payload.as_slice())
+                            .and_then(|raw| decode_row(descs.as_slice(), &columns, raw))
+                        {
+                            Ok(row) => rows.push(row),
+                            Err(e) => pending_err = Some(e),
+                        }
+                    }
+                }
+                b'C' => {
+                    rows_affected = parse_command_complete_rows(payload.as_slice());
+                }
+                b'I' | b'N' | b'S' | b'A' => {}
+                b'E' => {
+                    if pending_err.is_none() {
+                        pending_err =
+                            Some(Error::database(parse_error_response(payload.as_slice())));
+                    }
+                }
+                b'Z' => {
+                    self.tx_status = if !payload.is_empty() {
+                        payload[0]
+                    } else {
+                        b'I'
+                    };
+                    self.dirty = false;
+                    if let Some(err) = pending_err {
+                        return Err(err);
+                    }
+                    return Ok((rows, rows_affected));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn run_extended(&mut self, sql: &str, args: &[Value]) -> Result<(Vec<Row>, u64)> {
+        let mut param_oids: Vec<u32> = Vec::with_capacity(args.len());
+        let mut param_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(args.len());
+        for v in args.iter() {
+            let (oid, raw) = encode_pg_param(v);
+            param_oids.push(oid);
+            param_bytes.push(raw);
+        }
+
+        let cache_key = StmtKey {
+            sql: sql.to_string(),
+            param_oids: param_oids.clone(),
+        };
+        let cached = self.stmt_cache.get(&cache_key).cloned();
+
+        let mut evicted_close_name: Option<String> = None;
+        let (stmt_name, need_parse) = match cached {
+            Some(ref c) => (c.name.clone(), false),
+            None => {
+                if self.stmt_cap > 0 {
+                    if self.stmt_order.len() >= self.stmt_cap {
+                        if let Some(old_key) = self.stmt_order.pop_front() {
+                            if let Some(old_stmt) = self.stmt_cache.remove(&old_key) {
+                                evicted_close_name = Some(old_stmt.name);
+                            }
+                        }
+                    }
+                    let id = self.next_stmt_id;
+                    self.next_stmt_id += 1;
+                    (format!("fero_s_{}", id), true)
+                } else {
+                    (String::new(), true)
+                }
+            }
+        };
+
+        let mut wire_buf = Vec::with_capacity(256);
+        if let Some(ref old_name) = evicted_close_name {
+            wire_buf.extend_from_slice(encode_close(b'S', old_name.as_str())?.as_slice());
+        }
+        if need_parse {
+            wire_buf.extend_from_slice(
+                encode_parse(stmt_name.as_str(), sql, param_oids.as_slice())?.as_slice(),
+            );
+            wire_buf.extend_from_slice(encode_describe(b'S', stmt_name.as_str())?.as_slice());
+        }
+        wire_buf.extend_from_slice(
+            encode_bind("", stmt_name.as_str(), param_bytes.as_slice())?.as_slice(),
+        );
+        wire_buf.extend_from_slice(encode_execute("", 0)?.as_slice());
+        wire_buf.extend_from_slice(&encode_sync());
+
+        // Mark dirty before any wire I/O so mid-flight cancellation discards the conn.
+        self.dirty = true;
+        self.stream.write_all(wire_buf.as_slice()).await?;
+        self.stream.flush().await?;
+
+        let mut descs: Vec<PgColumnDesc> = match cached {
+            Some(ref c) => c.descs.clone(),
+            None => Vec::new(),
+        };
+        let mut columns: Arc<Vec<Column>> = match cached {
+            Some(ref c) => c.columns.clone(),
+            None => Arc::new(Vec::new()),
+        };
+        let mut rows: Vec<Row> = Vec::new();
+        let mut rows_affected: u64 = 0;
+        let mut pending_err: Option<Error> = None;
+        let mut parse_ok = !need_parse;
+        let mut describe_ok = !need_parse;
+
+        loop {
+            let (tag, payload) = self.stream.read_message().await?;
+            match tag {
+                b'1' => parse_ok = true,    // ParseComplete
+                b'n' => describe_ok = true, // NoData
+                b'2' | b'3' | b't' | b's' | b'I' | b'N' | b'S' | b'A' => {}
+                b'T' => match parse_row_description(payload.as_slice()) {
+                    Ok(d) => {
+                        describe_ok = true;
+                        columns = Arc::new(build_columns(d.as_slice()));
+                        descs = d;
+                    }
+                    Err(e) => {
+                        if pending_err.is_none() {
+                            pending_err = Some(e);
+                        }
+                    }
+                },
+                b'D' => {
+                    if pending_err.is_none() {
+                        match parse_data_row(payload.as_slice())
+                            .and_then(|raw| decode_row(descs.as_slice(), &columns, raw))
+                        {
+                            Ok(row) => rows.push(row),
+                            Err(e) => pending_err = Some(e),
+                        }
+                    }
+                }
+                b'C' => {
+                    rows_affected = parse_command_complete_rows(payload.as_slice());
+                }
+                b'E' => {
+                    if pending_err.is_none() {
+                        pending_err =
+                            Some(Error::database(parse_error_response(payload.as_slice())));
+                    }
+                }
+                b'Z' => {
+                    self.tx_status = if !payload.is_empty() {
+                        payload[0]
+                    } else {
+                        b'I'
+                    };
+                    self.dirty = false;
+                    // Cache the named prepared statement if Parse + Describe succeeded
+                    // even when Bind/Execute returned a runtime error (such as 23505),
+                    // because PostgreSQL retains named statements across query errors.
+                    if need_parse
+                        && parse_ok
+                        && describe_ok
+                        && self.stmt_cap > 0
+                        && !stmt_name.is_empty()
+                    {
+                        self.stmt_cache.insert(
+                            cache_key.clone(),
+                            CachedStatement {
+                                name: stmt_name,
+                                descs,
+                                columns,
+                            },
+                        );
+                        self.stmt_order.push_back(cache_key);
+                    }
+                    if let Some(err) = pending_err {
+                        return Err(err);
+                    }
+                    return Ok((rows, rows_affected));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'c> Executor for &'c mut PgConnection {
+    fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move {
+            let (_, affected) = if args.is_empty() {
+                self.run_simple(sql.as_str()).await?
+            } else {
+                self.run_extended(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(ExecuteResult::new(affected, None))
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move {
+            let (rows, _) = if args.is_empty() {
+                self.run_simple(sql.as_str()).await?
+            } else {
+                self.run_extended(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(rows)
+        })
+    }
+}
+
+impl PoolConnection for PgConnection {
+    fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
+    fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move { PgConnection::ping(self).await })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty || self.tx_status != b'I'
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move {
+            let (_, affected) = if args.is_empty() {
+                self.run_simple(sql.as_str()).await?
+            } else {
+                self.run_extended(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(ExecuteResult::new(affected, None))
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move {
+            let (rows, _) = if args.is_empty() {
+                self.run_simple(sql.as_str()).await?
+            } else {
+                self.run_extended(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(rows)
+        })
+    }
+
+    fn begin<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_simple("BEGIN").await?;
+            Ok(())
+        })
+    }
+
+    fn commit<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_simple("COMMIT").await?;
+            Ok(())
+        })
+    }
+
+    fn rollback<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_simple("ROLLBACK").await?;
+            Ok(())
+        })
+    }
+}
+
+/// Asynchronous connection pool for PostgreSQL.
+#[derive(Clone)]
+pub struct PgPool {
+    inner: Pool,
+}
+
+/// Checked-out PostgreSQL connection handle.
+pub type PgPoolConn = PoolConn;
+
+/// Active PostgreSQL transaction.
+pub type PgTransaction = Transaction;
+
+impl PgPool {
+    /// Connects a PostgreSQL pool from a connection URL (e.g.
+    /// `postgres://user:pass@localhost:5432/mydb`) using default [`PoolOptions`].
+    pub async fn connect(url: &str) -> Result<PgPool> {
+        let opts = PgConnectOptions::from_url(url)?;
+        PgPool::connect_with_options(opts, PoolOptions::new()).await
+    }
+
+    /// Connects a PostgreSQL pool using explicit [`PgConnectOptions`] and
+    /// default [`PoolOptions`].
+    pub async fn connect_with(options: PgConnectOptions) -> Result<PgPool> {
+        PgPool::connect_with_options(options, PoolOptions::new()).await
+    }
+
+    /// Connects a PostgreSQL pool from a connection URL with custom
+    /// [`PoolOptions`].
+    pub async fn connect_url_with(url: &str, pool_options: PoolOptions) -> Result<PgPool> {
+        let opts = PgConnectOptions::from_url(url)?;
+        PgPool::connect_with_options(opts, pool_options).await
+    }
+
+    /// Connects a PostgreSQL pool with explicit [`PgConnectOptions`] and
+    /// [`PoolOptions`].
+    pub async fn connect_with_options(
+        options: PgConnectOptions,
+        pool_options: PoolOptions,
+    ) -> Result<PgPool> {
+        let opener: ConnOpener = Arc::new(Box::new(move || {
+            let opts = options.clone();
+            box_future(async move {
+                let conn = PgConnection::connect_with(&opts).await?;
+                let boxed: Box<dyn PoolConnection> = Box::new(conn);
+                Ok(boxed)
+            })
+        }));
+        let inner = Pool::connect_with_opener(Dialect::Postgres, pool_options, opener).await?;
+        Ok(PgPool { inner })
+    }
+
+    /// Returns the SQL [`Dialect`] (`Dialect::Postgres`).
+    pub fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
+    /// Returns a snapshot of pool utilization.
+    pub fn stats(&self) -> PoolStats {
+        self.inner.stats()
+    }
+
+    /// Closes the pool and drops idle connections.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    /// Checks out a pooled PostgreSQL connection.
+    pub async fn acquire(&self) -> Result<PgPoolConn> {
+        self.inner.acquire().await
+    }
+
+    /// Starts a PostgreSQL transaction on a pooled connection.
+    pub async fn begin(&self) -> Result<PgTransaction> {
+        self.inner.begin().await
+    }
+}
+
+impl<'p> Executor for &'p PgPool {
+    fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        let pool = self.inner.clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.execute_inner(sql, args).await
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        let pool = self.inner.clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.fetch_all_inner(sql, args).await
+        })
+    }
+}
+
+async fn negotiate_tls(mut tcp: TcpStream, options: &PgConnectOptions) -> Result<PgStream> {
+    if options.tls_mode == PgTlsMode::Disable {
+        return Ok(PgStream::plain(tcp));
+    }
+
+    let req = encode_ssl_request();
+    tcp.write_all(&req).await?;
+    tcp.flush().await?;
+
+    let mut reply = [0u8; 1];
+    let n = tcp.read(&mut reply).await?;
+    if n == 0 {
+        return Err(Error::protocol(
+            "PostgreSQL server closed connection during SSLRequest",
+        ));
+    }
+    match reply[0] {
+        b'S' => {
+            let mut builder = TlsConnector::builder();
+            match options.tls_mode {
+                PgTlsMode::Prefer | PgTlsMode::Require => {
+                    builder.danger_accept_invalid_certs(true);
+                    builder.danger_accept_invalid_hostnames(true);
+                }
+                PgTlsMode::VerifyCa => {
+                    builder.danger_accept_invalid_hostnames(true);
+                }
+                PgTlsMode::VerifyFull => {}
+                PgTlsMode::Disable => {}
+            }
+            let connector = builder.build()?;
+            let sni = strip_ipv6_brackets(options.host.as_str());
+            let tls_stream = connector.connect(sni, tcp).await?;
+            Ok(PgStream::tls(tls_stream))
+        }
+        b'N' => {
+            if options.tls_mode == PgTlsMode::Prefer {
+                Ok(PgStream::plain(tcp))
+            } else {
+                Err(Error::new(
+                    crate::error::ErrorKind::Tls,
+                    "PostgreSQL server does not support TLS, but TLS is required",
+                ))
+            }
+        }
+        other => Err(Error::protocol(
+            format!(
+            "unexpected PostgreSQL SSLRequest reply byte 0x{:02x}",
+            other
+        ),
+        )),
+    }
+}
+
+fn build_columns(descs: &[PgColumnDesc]) -> Vec<Column> {
+    let mut cols = Vec::with_capacity(descs.len());
+    for (idx, d) in descs.iter().enumerate() {
+        cols.push(Column {
+            name: d.name.clone(),
+            type_name: oid_type_name(d.type_oid).to_string(),
+            ordinal: idx,
+        });
+    }
+    cols
+}
+
+fn decode_row(
+    descs: &[PgColumnDesc],
+    columns: &Arc<Vec<Column>>,
+    raw_fields: Vec<Option<Vec<u8>>>,
+) -> Result<Row> {
+    let mut vals = Vec::with_capacity(raw_fields.len());
+    for (idx, field) in raw_fields.iter().enumerate() {
+        let oid = if idx < descs.len() {
+            descs[idx].type_oid
+        } else {
+            0
+        };
+        let raw_slice = match field {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        };
+        vals.push(decode_pg_value(oid, raw_slice)?);
+    }
+    Ok(Row::new(columns.clone(), vals))
+}

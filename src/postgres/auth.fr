@@ -1,0 +1,350 @@
+// PostgreSQL authentication handlers: Cleartext, MD5, and SCRAM-SHA-256
+// (RFC 5802 / RFC 7677).
+
+use base64::prelude::*;
+use crypto::{
+    Digest,
+    hmac::{Hmac, Mac},
+    md5::Md5,
+    sha2::Sha256,
+    subtle::constant_time_eq,
+};
+use rand::Rng;
+
+use crate::{
+    error::{Error, Result},
+    postgres::wire::{
+        PgStream, encode_password_message, encode_sasl_initial_response, encode_sasl_response,
+        parse_error_response,
+    },
+};
+
+/// Handles an incoming PostgreSQL `Authentication` (`'R'`) message payload and
+/// drives any follow-up challenge-response exchanges until `AuthenticationOk`.
+pub(crate) async fn handle_auth(
+    stream: &mut PgStream,
+    initial_payload: &[u8],
+    user: &str,
+    password: &str,
+) -> Result<()> {
+    let mut payload = initial_payload.to_vec();
+    loop {
+        if payload.len() < 4 {
+            return Err(Error::protocol(
+                "truncated PostgreSQL Authentication message",
+            ));
+        }
+        let code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        match code {
+            0 => return Ok(()), // AuthenticationOk
+            3 => {
+                // AuthenticationCleartextPassword
+                let msg = encode_password_message(password)?;
+                stream.write_all(msg.as_slice()).await?;
+                stream.flush().await?;
+                payload = read_next_auth_payload(stream).await?;
+            }
+            5 => {
+                // AuthenticationMD5Password
+                if payload.len() < 8 {
+                    return Err(Error::protocol("truncated PostgreSQL MD5 salt"));
+                }
+                let salt = [payload[4], payload[5], payload[6], payload[7]];
+                let resp = md5_auth_response(user, password, salt);
+                let msg = encode_password_message(resp.as_str())?;
+                stream.write_all(msg.as_slice()).await?;
+                stream.flush().await?;
+                payload = read_next_auth_payload(stream).await?;
+            }
+            10 => {
+                // AuthenticationSASL
+                let mechanisms = parse_sasl_mechanisms(&payload[4..]);
+                let has_scram = mechanisms.iter().any(|m| m.as_str() == "SCRAM-SHA-256");
+                if !has_scram {
+                    return Err(Error::authentication(
+                        format!(
+                        "unsupported PostgreSQL SASL mechanisms: {:?}",
+                        mechanisms
+                    ),
+                    ));
+                }
+                perform_scram_sha256(stream, password).await?;
+                // Expect AuthenticationOk next
+                payload = read_next_auth_payload(stream).await?;
+            }
+            other => {
+                return Err(Error::authentication(
+                    format!(
+                    "unsupported PostgreSQL authentication method code {}",
+                    other
+                ),
+                ));
+            }
+        }
+    }
+}
+
+async fn read_next_auth_payload(stream: &mut PgStream) -> Result<Vec<u8>> {
+    loop {
+        let (tag, payload) = stream.read_message().await?;
+        match tag {
+            b'R' => return Ok(payload),
+            b'N' | b'S' | b'A' => {} // Skip asynchronous notices/status during auth
+            b'E' => return Err(Error::database(parse_error_response(payload.as_slice()))),
+            other => {
+                return Err(Error::protocol(
+                    format!(
+                    "unexpected PostgreSQL message '{}' during authentication",
+                    other as char
+                ),
+                ));
+            }
+        }
+    }
+}
+
+fn parse_sasl_mechanisms(data: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let start = pos;
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        if pos > start {
+            out.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
+        } else {
+            break;
+        }
+        pos += 1;
+    }
+    out
+}
+
+/// Computes PostgreSQL MD5 authentication response:
+/// `"md5" + hex(md5(hex(md5(password || user)) || salt))`.
+pub(crate) fn md5_auth_response(user: &str, password: &str, salt: [u8; 4]) -> String {
+    let mut h1 = Md5::new();
+    h1.update(password.as_bytes());
+    h1.update(user.as_bytes());
+    let inner_hex = hex_lower(h1.finalize().as_slice());
+
+    let mut h2 = Md5::new();
+    h2.update(inner_hex.as_bytes());
+    h2.update(&salt);
+    let outer_hex = hex_lower(h2.finalize().as_slice());
+
+    let mut out = String::with_capacity(35);
+    out.push_str("md5");
+    out.push_str(outer_hex.as_str());
+    out
+}
+
+async fn perform_scram_sha256(stream: &mut PgStream, password: &str) -> Result<()> {
+    let mut nonce_bytes = [0u8; 18];
+    {
+        let mut rng = rand::rng();
+        rng.fill(&mut nonce_bytes);
+    }
+    let client_nonce = BASE64_STANDARD.encode(&nonce_bytes);
+
+    let client_first_bare = format!("n=,r={}", client_nonce);
+    let client_first_message = format!("n,,{}", client_first_bare);
+
+    let init_frame =
+        encode_sasl_initial_response("SCRAM-SHA-256", client_first_message.as_bytes())?;
+    stream.write_all(init_frame.as_slice()).await?;
+    stream.flush().await?;
+
+    // Expect AuthenticationSASLContinue (code = 11)
+    let cont_payload = read_next_auth_payload(stream).await?;
+    if cont_payload.len() < 4 {
+        return Err(Error::protocol("truncated AuthenticationSASLContinue"));
+    }
+    let cont_code = i32::from_be_bytes([
+        cont_payload[0],
+        cont_payload[1],
+        cont_payload[2],
+        cont_payload[3],
+    ]);
+    if cont_code != 11 {
+        return Err(Error::authentication(
+            format!(
+            "expected SCRAM SASLContinue (11), got {}",
+            cont_code
+        ),
+        ));
+    }
+    let server_first_message = std::str::from_utf8(&cont_payload[4..])
+        .map_err(|_| Error::protocol("invalid UTF-8 in SCRAM server-first-message"))?;
+
+    let (client_final_msg, expected_server_sig) = scram_sha256_step2(
+        password,
+        client_nonce.as_str(),
+        client_first_bare.as_str(),
+        server_first_message,
+    )?;
+
+    let resp_frame = encode_sasl_response(client_final_msg.as_bytes())?;
+    stream.write_all(resp_frame.as_slice()).await?;
+    stream.flush().await?;
+
+    // Expect AuthenticationSASLFinal (code = 12)
+    let final_payload = read_next_auth_payload(stream).await?;
+    if final_payload.len() < 4 {
+        return Err(Error::protocol("truncated AuthenticationSASLFinal"));
+    }
+    let final_code = i32::from_be_bytes([
+        final_payload[0],
+        final_payload[1],
+        final_payload[2],
+        final_payload[3],
+    ]);
+    if final_code != 12 {
+        return Err(Error::authentication(
+            format!(
+            "expected SCRAM SASLFinal (12), got {}",
+            final_code
+        ),
+        ));
+    }
+    let server_final_msg = std::str::from_utf8(&final_payload[4..])
+        .map_err(|_| Error::protocol("invalid UTF-8 in SCRAM server-final-message"))?;
+
+    verify_scram_server_final(server_final_msg, expected_server_sig.as_slice())
+}
+
+/// Computes SCRAM-SHA-256 `client-final-message` and expected `ServerSignature`.
+pub(crate) fn scram_sha256_step2(
+    password: &str,
+    client_nonce: &str,
+    client_first_bare: &str,
+    server_first_message: &str,
+) -> Result<(String, Vec<u8>)> {
+    let mut server_nonce: Option<&str> = None;
+    let mut salt_b64: Option<&str> = None;
+    let mut iterations: Option<u32> = None;
+
+    for part in server_first_message.split(',') {
+        if let Some(v) = part.strip_prefix("r=") {
+            server_nonce = Some(v);
+        } else if let Some(v) = part.strip_prefix("s=") {
+            salt_b64 = Some(v);
+        } else if let Some(v) = part.strip_prefix("i=") {
+            iterations = v.parse::<u32>().ok();
+        }
+    }
+
+    let Some(r_full) = server_nonce else {
+        return Err(Error::authentication(
+            "missing nonce `r=` in SCRAM server-first-message",
+        ));
+    };
+    if !r_full.starts_with(client_nonce) || r_full.len() <= client_nonce.len() {
+        return Err(Error::authentication(
+            "SCRAM server nonce does not extend client nonce",
+        ));
+    }
+    let Some(s_b64) = salt_b64 else {
+        return Err(Error::authentication(
+            "missing salt `s=` in SCRAM server-first-message",
+        ));
+    };
+    let Some(iters) = iterations else {
+        return Err(Error::authentication(
+            "missing or invalid iteration count `i=` in SCRAM server-first-message",
+        ));
+    };
+    if iters == 0 || iters > 1_000_000 {
+        return Err(Error::authentication(
+            format!(
+            "unsupported SCRAM iteration count {}",
+            iters
+        ),
+        ));
+    }
+    let salt = BASE64_STANDARD
+        .decode(s_b64)
+        .map_err(|_| Error::authentication("invalid base64 salt in SCRAM server-first-message"))?;
+
+    let salted_password = pbkdf2_hmac_sha256(password.as_bytes(), salt.as_slice(), iters);
+    let client_key = hmac_sha256(salted_password.as_slice(), b"Client Key");
+    let stored_key = Sha256::digest(client_key.as_slice());
+
+    let client_final_without_proof = format!("c=biws,r={}", r_full);
+    let auth_message = format!(
+        "{},{},{}",
+        client_first_bare, server_first_message, client_final_without_proof
+    );
+
+    let client_sig = hmac_sha256(stored_key.as_slice(), auth_message.as_bytes());
+    let mut client_proof = Vec::with_capacity(client_key.len());
+    for i in 0..client_key.len() {
+        client_proof.push(client_key[i] ^ client_sig[i]);
+    }
+
+    let server_key = hmac_sha256(salted_password.as_slice(), b"Server Key");
+    let server_sig = hmac_sha256(server_key.as_slice(), auth_message.as_bytes());
+
+    let proof_b64 = BASE64_STANDARD.encode(client_proof.as_slice());
+    let client_final = format!("{},p={}", client_final_without_proof, proof_b64);
+    Ok((client_final, server_sig))
+}
+
+pub(crate) fn verify_scram_server_final(
+    server_final_msg: &str,
+    expected_server_sig: &[u8],
+) -> Result<()> {
+    for part in server_final_msg.split(',') {
+        if let Some(v_b64) = part.strip_prefix("v=") {
+            let server_sig = BASE64_STANDARD.decode(v_b64).map_err(|_| {
+                Error::authentication("invalid base64 verifier in SCRAM server-final-message")
+            })?;
+            if constant_time_eq(server_sig.as_slice(), expected_server_sig) {
+                return Ok(());
+            }
+            return Err(Error::authentication(
+                "SCRAM-SHA-256 server signature verification failed",
+            ));
+        }
+        if let Some(err) = part.strip_prefix("e=") {
+            return Err(Error::authentication(format!("SCRAM error: {}", err)));
+        }
+    }
+    Err(Error::authentication(
+        "missing verifier `v=` in SCRAM server-final-message",
+    ))
+}
+
+/// PBKDF2-HMAC-SHA256 (`Hi(str, salt, i)` in RFC 5802) producing 32 bytes.
+pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut u = hmac_sha256(password, salt_block.as_slice());
+    let mut out = u.clone();
+    for _ in 1..iterations {
+        u = hmac_sha256(password, u.as_slice());
+        for j in 0..out.len() {
+            out[j] ^= u[j];
+        }
+    }
+    out
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes.iter() {
+        out.push(HEX[(*b >> 4) as usize] as char);
+        out.push(HEX[(*b & 0x0f) as usize] as char);
+    }
+    out
+}

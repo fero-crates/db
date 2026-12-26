@@ -1,0 +1,602 @@
+// Query execution traits, BoxFuture helper, fluent Query/QueryAs/QueryScalar
+// types, and dialect-aware QueryBuilder.
+
+use std::{future::Future, marker::PhantomData, pin::Pin};
+
+use crate::{
+    error::{Error, Result},
+    rebind::{Dialect, rebind_sql},
+    value::{FromRow, FromValue, IntoValue, Row, Value},
+};
+
+/// A heap-allocated, pinned, `Send` future returned by trait-based database
+/// operations.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Wraps a future into a [`BoxFuture`].
+pub(crate) fn box_future<'a, F, T>(fut: F) -> BoxFuture<'a, T>
+where
+    F: Future<Output = T> + Send + 'a,
+{
+    let b: Box<dyn Future<Output = T> + Send + 'a> = Box::new(fut);
+    Box::into_pin(b)
+}
+
+/// Result metadata returned by non-row-returning SQL statements (`INSERT`,
+/// `UPDATE`, `DELETE`, DDL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecuteResult {
+    rows_affected: u64,
+    last_insert_id: Option<u64>,
+}
+
+impl ExecuteResult {
+    /// Creates an [`ExecuteResult`].
+    pub fn new(rows_affected: u64, last_insert_id: Option<u64>) -> ExecuteResult {
+        ExecuteResult {
+            rows_affected,
+            last_insert_id,
+        }
+    }
+
+    /// Number of rows inserted, updated, or deleted by the statement.
+    pub fn rows_affected(&self) -> u64 {
+        self.rows_affected
+    }
+
+    /// Driver-reported last auto-increment insert ID (populated by MySQL).
+    pub fn last_insert_id(&self) -> Option<u64> {
+        self.last_insert_id
+    }
+}
+
+/// Anything capable of executing SQL statements and queries (a connection pool,
+/// a checked-out connection, or an active transaction).
+pub trait Executor {
+    /// Returns the target SQL [`Dialect`] of this executor.
+    fn dialect(&self) -> Dialect;
+
+    /// Returns `true` when this executor automatically rewrites `?` / `$N`
+    /// placeholders for its target dialect.
+    ///
+    /// Concrete pools (`PgPool`, `MySqlPool`) return `false` so native syntax
+    /// (such as PostgreSQL JSONB `?` operators) passes through untouched;
+    /// `AnyPool` and `AnyTransaction` return `true`.
+    fn auto_rebind(&self) -> bool {
+        false
+    }
+
+    /// Executes a SQL statement with bound parameters and returns affected row
+    /// counts.
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>>;
+
+    /// Executes a SQL query with bound parameters and collects all returned
+    /// [`Row`]s.
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>>;
+}
+
+/// A parameterized SQL query returning untyped [`Row`]s or an [`ExecuteResult`].
+#[derive(Clone, Debug)]
+pub struct Query {
+    sql: String,
+    args: Vec<Value>,
+    rebind: bool,
+    bind_err: Option<Error>,
+}
+
+impl Query {
+    /// Creates a new [`Query`] with the given SQL text.
+    pub fn new<S: Into<String>>(sql: S) -> Query {
+        Query {
+            sql: sql.into(),
+            args: Vec::new(),
+            rebind: false,
+            bind_err: None,
+        }
+    }
+
+    /// Appends a bound parameter value to the query.
+    ///
+    /// If converting `value` fails (for example, JSON serialization failure),
+    /// the error is recorded and returned when the query is executed.
+    pub fn bind<T: IntoValue>(mut self, value: T) -> Query {
+        if self.bind_err.is_none() {
+            match value.into_value() {
+                Ok(v) => self.args.push(v),
+                Err(e) => self.bind_err = Some(e),
+            }
+        }
+        self
+    }
+
+    /// Enables automatic placeholder rewriting (`?` <-> `$1, $2`) even when
+    /// executed on a concrete pool (`PgPool` or `MySqlPool`).
+    pub fn rebind(mut self) -> Query {
+        self.rebind = true;
+        self
+    }
+
+    /// Returns the SQL string currently held by this query.
+    pub fn sql(&self) -> &str {
+        self.sql.as_str()
+    }
+
+    /// Returns the currently bound parameter values.
+    pub fn args(&self) -> &[Value] {
+        self.args.as_slice()
+    }
+
+    fn prepare(self, dialect: Dialect, auto_rebind: bool) -> Result<(String, Vec<Value>)> {
+        if let Some(err) = self.bind_err {
+            return Err(err);
+        }
+        if self.rebind || auto_rebind {
+            rebind_sql(self.sql.as_str(), self.args.as_slice(), dialect)
+        } else {
+            Ok((self.sql, self.args))
+        }
+    }
+
+    /// Executes the statement on `executor` and returns [`ExecuteResult`].
+    pub async fn execute<E: Executor>(self, mut executor: E) -> Result<ExecuteResult> {
+        let dialect = executor.dialect();
+        let auto = executor.auto_rebind();
+        let (sql, args) = self.prepare(dialect, auto)?;
+        executor.execute_raw(sql, args).await
+    }
+
+    /// Executes the query on `executor` and returns all resulting [`Row`]s.
+    pub async fn fetch_all<E: Executor>(self, mut executor: E) -> Result<Vec<Row>> {
+        let dialect = executor.dialect();
+        let auto = executor.auto_rebind();
+        let (sql, args) = self.prepare(dialect, auto)?;
+        executor.fetch_all_raw(sql, args).await
+    }
+
+    /// Executes the query and returns the first [`Row`], or
+    /// [`ErrorKind::RowNotFound`](crate::ErrorKind::RowNotFound) if zero rows
+    /// were returned.
+    pub async fn fetch_one<E: Executor>(self, executor: E) -> Result<Row> {
+        let mut rows = self.fetch_all(executor).await?;
+        if rows.is_empty() {
+            return Err(Error::row_not_found());
+        }
+        Ok(rows.swap_remove(0))
+    }
+
+    /// Executes the query and returns the first [`Row`], or `None` if zero rows
+    /// were returned.
+    pub async fn fetch_optional<E: Executor>(self, executor: E) -> Result<Option<Row>> {
+        let mut rows = self.fetch_all(executor).await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(rows.swap_remove(0)))
+    }
+}
+
+/// A parameterized SQL query that decodes each returned [`Row`] into `T` via
+/// [`FromRow`].
+#[derive(Clone, Debug)]
+pub struct QueryAs<T> {
+    inner: Query,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> QueryAs<T> {
+    /// Creates a new [`QueryAs`] for the given SQL text.
+    pub fn new<S: Into<String>>(sql: S) -> QueryAs<T> {
+        QueryAs {
+            inner: Query::new(sql),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Appends a bound parameter value to the query.
+    pub fn bind<V: IntoValue>(mut self, value: V) -> QueryAs<T> {
+        self.inner = self.inner.bind(value);
+        self
+    }
+
+    /// Enables automatic placeholder rewriting (`?` <-> `$1, $2`) even when
+    /// executed on a concrete pool.
+    pub fn rebind(mut self) -> QueryAs<T> {
+        self.inner = self.inner.rebind();
+        self
+    }
+
+    /// Returns the SQL string currently held by this query.
+    pub fn sql(&self) -> &str {
+        self.inner.sql()
+    }
+
+    /// Returns the currently bound parameter values.
+    pub fn args(&self) -> &[Value] {
+        self.inner.args()
+    }
+}
+
+impl<T: FromRow> QueryAs<T> {
+    /// Executes the query and decodes every returned row into `T`.
+    pub async fn fetch_all<E: Executor>(self, executor: E) -> Result<Vec<T>> {
+        let rows = self.inner.fetch_all(executor).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            out.push(T::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Executes the query and decodes the first row into `T`, returning
+    /// [`ErrorKind::RowNotFound`](crate::ErrorKind::RowNotFound) if empty.
+    pub async fn fetch_one<E: Executor>(self, executor: E) -> Result<T> {
+        let row = self.inner.fetch_one(executor).await?;
+        T::from_row(&row)
+    }
+
+    /// Executes the query and decodes the first row into `Some(T)`, or `None`
+    /// if no rows were returned.
+    pub async fn fetch_optional<E: Executor>(self, executor: E) -> Result<Option<T>> {
+        match self.inner.fetch_optional(executor).await? {
+            Some(row) => Ok(Some(T::from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// A parameterized SQL query that decodes the first column of each row into `T`
+/// via [`FromValue`].
+#[derive(Clone, Debug)]
+pub struct QueryScalar<T> {
+    inner: Query,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> QueryScalar<T> {
+    /// Creates a new [`QueryScalar`] for the given SQL text.
+    pub fn new<S: Into<String>>(sql: S) -> QueryScalar<T> {
+        QueryScalar {
+            inner: Query::new(sql),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Appends a bound parameter value to the query.
+    pub fn bind<V: IntoValue>(mut self, value: V) -> QueryScalar<T> {
+        self.inner = self.inner.bind(value);
+        self
+    }
+
+    /// Enables automatic placeholder rewriting (`?` <-> `$1, $2`) even when
+    /// executed on a concrete pool.
+    pub fn rebind(mut self) -> QueryScalar<T> {
+        self.inner = self.inner.rebind();
+        self
+    }
+
+    /// Returns the SQL string currently held by this query.
+    pub fn sql(&self) -> &str {
+        self.inner.sql()
+    }
+
+    /// Returns the currently bound parameter values.
+    pub fn args(&self) -> &[Value] {
+        self.inner.args()
+    }
+}
+
+impl<T: FromValue> QueryScalar<T> {
+    /// Executes the query and decodes column `0` of every row into `T`.
+    pub async fn fetch_all<E: Executor>(self, executor: E) -> Result<Vec<T>> {
+        let rows = self.inner.fetch_all(executor).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            out.push(row.try_get::<T, _>(0usize)?);
+        }
+        Ok(out)
+    }
+
+    /// Executes the query and decodes column `0` of the first row into `T`.
+    pub async fn fetch_one<E: Executor>(self, executor: E) -> Result<T> {
+        let row = self.inner.fetch_one(executor).await?;
+        row.try_get::<T, _>(0usize)
+    }
+
+    /// Executes the query and decodes column `0` of the first row into
+    /// `Some(T)`, or `None` if zero rows were returned.
+    pub async fn fetch_optional<E: Executor>(self, executor: E) -> Result<Option<T>> {
+        match self.inner.fetch_optional(executor).await? {
+            Some(row) => Ok(Some(row.try_get::<T, _>(0usize)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Creates a parameterized [`Query`].
+pub fn query<S: Into<String>>(sql: S) -> Query {
+    Query::new(sql)
+}
+
+/// Creates a parameterized [`QueryAs`] mapping rows into `T: FromRow`.
+pub fn query_as<T, S: Into<String>>(sql: S) -> QueryAs<T> {
+    QueryAs::new(sql)
+}
+
+/// Creates a parameterized [`QueryScalar`] decoding the first column of each
+/// row into `T: FromValue`.
+pub fn query_scalar<T, S: Into<String>>(sql: S) -> QueryScalar<T> {
+    QueryScalar::new(sql)
+}
+
+// --- Dialect-aware QueryBuilder ---------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Segment {
+    Sql(String),
+    Bind(Value),
+}
+
+/// Dynamic SQL builder that generates dialect-appropriate placeholders
+/// (`$1, $2, ...` for PostgreSQL or `?, ?, ...` for MySQL) automatically.
+///
+/// # Examples
+/// ```fero
+/// use db::{Dialect, QueryBuilder};
+///
+/// let mut qb = QueryBuilder::new("SELECT id, name FROM users WHERE id IN (");
+/// {
+///     let mut sep = qb.separated(", ");
+///     for id in [1i64, 2, 3] {
+///         sep.push_bind(id);
+///     }
+/// }
+/// qb.push(") AND active = ").push_bind(true);
+///
+/// let (pg_sql, pg_args) = qb.render(Dialect::Postgres);
+/// assert_eq!(pg_sql, "SELECT id, name FROM users WHERE id IN ($1, $2, $3) AND active = $4");
+/// assert_eq!(pg_args.len(), 4);
+///
+/// let (my_sql, my_args) = qb.render(Dialect::MySql);
+/// assert_eq!(my_sql, "SELECT id, name FROM users WHERE id IN (?, ?, ?) AND active = ?");
+/// assert_eq!(my_args.len(), 4);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct QueryBuilder {
+    segments: Vec<Segment>,
+    bind_err: Option<Error>,
+}
+
+impl QueryBuilder {
+    /// Creates a new [`QueryBuilder`] starting with `init` SQL text.
+    pub fn new<S: Into<String>>(init: S) -> QueryBuilder {
+        let s = init.into();
+        let mut segments = Vec::new();
+        if !s.is_empty() {
+            segments.push(Segment::Sql(s));
+        }
+        QueryBuilder {
+            segments,
+            bind_err: None,
+        }
+    }
+
+    /// Appends a raw SQL fragment.
+    pub fn push(&mut self, sql: &str) -> &mut QueryBuilder {
+        if !sql.is_empty() {
+            if let Some(Segment::Sql(last)) = self.segments.last_mut() {
+                last.push_str(sql);
+            } else {
+                self.segments.push(Segment::Sql(sql.to_string()));
+            }
+        }
+        self
+    }
+
+    /// Appends a bound parameter whose placeholder (`$N` or `?`) is generated
+    /// when rendered or executed.
+    ///
+    /// If converting `value` fails, the error is recorded and surfaced by
+    /// [`QueryBuilder::try_render`], [`QueryBuilder::execute`], or `fetch_*`.
+    pub fn push_bind<T: IntoValue>(&mut self, value: T) -> &mut QueryBuilder {
+        if self.bind_err.is_none() {
+            match value.into_value() {
+                Ok(v) => self.segments.push(Segment::Bind(v)),
+                Err(e) => self.bind_err = Some(e),
+            }
+        }
+        self
+    }
+
+    /// Starts a separated list (for example, `IN (...)` values, `SET` clauses,
+    /// or `VALUES (...)` tuples) joined by `separator`.
+    pub fn separated<'a>(&'a mut self, separator: &'a str) -> Separated<'a> {
+        Separated {
+            builder: self,
+            separator,
+            has_items: false,
+        }
+    }
+
+    /// Renders the SQL string and parameter list for `dialect`.
+    ///
+    /// Use [`QueryBuilder::try_render`] if bound parameters may fail conversion
+    /// (for example, `Json<T>` serialization).
+    pub fn render(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        let mut sql = String::new();
+        let mut args = Vec::new();
+        let mut idx: usize = 0;
+        for seg in self.segments.iter() {
+            match seg {
+                Segment::Sql(s) => sql.push_str(s.as_str()),
+                Segment::Bind(v) => {
+                    idx += 1;
+                    match dialect {
+                        Dialect::Postgres => {
+                            sql.push('$');
+                            sql.push_str(idx.to_string().as_str());
+                        }
+                        Dialect::MySql => sql.push('?'),
+                    }
+                    args.push(v.clone());
+                }
+            }
+        }
+        (sql, args)
+    }
+
+    /// Renders the SQL string and parameter list for `dialect`, returning any
+    /// deferred parameter conversion error.
+    pub fn try_render(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
+        if let Some(ref err) = self.bind_err {
+            return Err(err.clone());
+        }
+        Ok(self.render(dialect))
+    }
+
+    /// Builds a [`Query`] rendered for `dialect`.
+    pub fn build(&self, dialect: Dialect) -> Query {
+        let (sql, args) = self.render(dialect);
+        Query {
+            sql,
+            args,
+            rebind: false,
+            bind_err: self.bind_err.clone(),
+        }
+    }
+
+    /// Builds a [`QueryAs`] rendered for `dialect`.
+    pub fn build_query_as<T>(&self, dialect: Dialect) -> QueryAs<T> {
+        QueryAs {
+            inner: self.build(dialect),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Builds a [`QueryScalar`] rendered for `dialect`.
+    pub fn build_query_scalar<T>(&self, dialect: Dialect) -> QueryScalar<T> {
+        QueryScalar {
+            inner: self.build(dialect),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Renders for `executor.dialect()` and executes the statement.
+    pub async fn execute<E: Executor>(&self, mut executor: E) -> Result<ExecuteResult> {
+        let (sql, args) = self.try_render(executor.dialect())?;
+        executor.execute_raw(sql, args).await
+    }
+
+    /// Renders for `executor.dialect()` and fetches all rows.
+    pub async fn fetch_all<E: Executor>(&self, mut executor: E) -> Result<Vec<Row>> {
+        let (sql, args) = self.try_render(executor.dialect())?;
+        executor.fetch_all_raw(sql, args).await
+    }
+
+    /// Renders for `executor.dialect()` and fetches a single row.
+    pub async fn fetch_one<E: Executor>(&self, executor: E) -> Result<Row> {
+        let mut rows = self.fetch_all(executor).await?;
+        if rows.is_empty() {
+            return Err(Error::row_not_found());
+        }
+        Ok(rows.swap_remove(0))
+    }
+
+    /// Renders for `executor.dialect()` and fetches an optional row.
+    pub async fn fetch_optional<E: Executor>(&self, executor: E) -> Result<Option<Row>> {
+        let mut rows = self.fetch_all(executor).await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(rows.swap_remove(0)))
+    }
+
+    /// Renders for `executor.dialect()` and fetches all rows decoded as `T`.
+    pub async fn fetch_all_as<T: FromRow, E: Executor>(&self, executor: E) -> Result<Vec<T>> {
+        let rows = self.fetch_all(executor).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            out.push(T::from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Renders for `executor.dialect()` and fetches one row decoded as `T`.
+    pub async fn fetch_one_as<T: FromRow, E: Executor>(&self, executor: E) -> Result<T> {
+        let row = self.fetch_one(executor).await?;
+        T::from_row(&row)
+    }
+
+    /// Renders for `executor.dialect()` and fetches an optional row decoded as `T`.
+    pub async fn fetch_optional_as<T: FromRow, E: Executor>(
+        &self,
+        executor: E,
+    ) -> Result<Option<T>> {
+        match self.fetch_optional(executor).await? {
+            Some(row) => Ok(Some(T::from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Renders for `executor.dialect()` and fetches column `0` of one row as `T`.
+    pub async fn fetch_one_scalar<T: FromValue, E: Executor>(&self, executor: E) -> Result<T> {
+        let row = self.fetch_one(executor).await?;
+        row.try_get::<T, _>(0usize)
+    }
+
+    /// Renders for `executor.dialect()` and fetches column `0` of an optional
+    /// row as `T`.
+    pub async fn fetch_optional_scalar<T: FromValue, E: Executor>(
+        &self,
+        executor: E,
+    ) -> Result<Option<T>> {
+        match self.fetch_optional(executor).await? {
+            Some(row) => Ok(Some(row.try_get::<T, _>(0usize)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Helper returned by [`QueryBuilder::separated`] that inserts a separator
+/// before every item after the first.
+pub struct Separated<'a> {
+    builder: &'a mut QueryBuilder,
+    separator: &'a str,
+    has_items: bool,
+}
+
+impl<'a> Separated<'a> {
+    /// Pushes the separator (if needed) followed by a raw SQL fragment.
+    pub fn push(&mut self, sql: &str) -> &mut Separated<'a> {
+        if self.has_items {
+            self.builder.push(self.separator);
+        }
+        self.has_items = true;
+        self.builder.push(sql);
+        self
+    }
+
+    /// Pushes the separator (if needed) followed by a bound parameter.
+    pub fn push_bind<T: IntoValue>(&mut self, value: T) -> &mut Separated<'a> {
+        if self.has_items {
+            self.builder.push(self.separator);
+        }
+        self.has_items = true;
+        self.builder.push_bind(value);
+        self
+    }
+
+    /// Appends a raw SQL fragment without inserting the separator (for example,
+    /// closing `)` after a tuple).
+    pub fn push_unseparated(&mut self, sql: &str) -> &mut Separated<'a> {
+        self.builder.push(sql);
+        self
+    }
+}

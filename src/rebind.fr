@@ -1,0 +1,538 @@
+// Dialect-aware lexical SQL placeholder rewriter (`?` <-> `$1, $2, ...`) and
+// statement splitter.
+
+use std::fmt::{self, Display, Formatter};
+
+use crate::{
+    error::{Error, Result},
+    value::Value,
+};
+
+/// Target SQL dialect controlling parameter placeholder syntax and wire behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    /// PostgreSQL (`$1`, `$2`, ... positional placeholders).
+    Postgres,
+    /// MySQL / MariaDB (`?` sequential placeholders).
+    MySql,
+}
+
+impl Display for Dialect {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Dialect::Postgres => f.write_str("postgres"),
+            Dialect::MySql => f.write_str("mysql"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceholderStyle {
+    None,
+    Question,
+    Dollar,
+}
+
+/// Rewrites SQL parameter placeholders (`?` or `$1, $2, ...`) and adjusts the
+/// bound [`Value`] list for `target` [`Dialect`].
+///
+/// The lexical scanner skips single-quoted string literals (`'...'`, `''`,
+/// PostgreSQL `E'...'` escapes, and MySQL `\'`/`\\` escapes), double-quoted
+/// identifiers/strings (`"..."`, `""`), backtick identifiers (`` `...` ``,
+/// `` `` ``), PostgreSQL dollar-quoted strings (`$tag$...$tag$`), `--` line
+/// comments (and `#` line comments for MySQL), and `/* ... */` block comments
+/// (nested for PostgreSQL, non-nested for MySQL) so characters inside literals
+/// or comments are never modified.
+///
+/// # Placeholder Rules
+/// - `??` emits a single literal `?` (useful for PostgreSQL JSONB `?` operators when writing
+///   portable `?`-style queries).
+/// - `?` -> `$1, $2, ...` when `target == Dialect::Postgres`.
+/// - `$N` -> `?` when `target == Dialect::MySql`, automatically reordering or duplicating bound
+///   arguments when `$N` is referenced out of order or multiple times (e.g., `WHERE a = $1 OR b =
+///   $1`).
+/// - Mixing `?` and `$N`, referencing `$0` or out-of-range `$N`, or leaving bound arguments unused
+///   returns a [`ErrorKind::Configuration`](crate::ErrorKind::Configuration) error.
+///
+/// # Examples
+/// ```fero
+/// use db::{Dialect, Value, rebind_sql};
+///
+/// let (pg_sql, pg_args) = rebind_sql(
+///     "SELECT * FROM users WHERE name = ? AND meta ?? 'role' AND active = ?",
+///     &[Value::Text("alice".into()), Value::Bool(true)],
+///     Dialect::Postgres,
+/// )
+/// .unwrap();
+/// assert_eq!(pg_sql, "SELECT * FROM users WHERE name = $1 AND meta ? 'role' AND active = $2");
+/// assert_eq!(pg_args.len(), 2);
+///
+/// let (my_sql, my_args) = rebind_sql(
+///     "SELECT * FROM users WHERE a = $1 OR b = $1",
+///     &[Value::I64(42)],
+///     Dialect::MySql,
+/// )
+/// .unwrap();
+/// assert_eq!(my_sql, "SELECT * FROM users WHERE a = ? OR b = ?");
+/// assert_eq!(my_args, vec![Value::I64(42), Value::I64(42)]);
+/// ```
+pub fn rebind_sql(sql: &str, args: &[Value], target: Dialect) -> Result<(String, Vec<Value>)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut out_args: Vec<Value> = Vec::with_capacity(args.len());
+    let mut used_dollar: Vec<bool> = vec![false; args.len()];
+    let mut style = PlaceholderStyle::None;
+    let mut q_index: usize = 0;
+    let mut i: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. Line comment `-- ... \n`
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 1b. MySQL `# ... \n` line comment (`#` is a JSON/geometric operator on Postgres)
+        if target == Dialect::MySql && b == b'#' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 2. Block comment `/* ... */` (nested on PostgreSQL, non-nested on MySQL)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth: usize = 1;
+            while i < len && depth > 0 {
+                if target == Dialect::Postgres
+                    && bytes[i] == b'/'
+                    && i + 1 < len
+                    && bytes[i + 1] == b'*'
+                {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 3. PostgreSQL escape string `E'...'` / `e'...'`
+        if (b == b'E' || b == b'e')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            let start = i;
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i = advance_after_escape(bytes, i);
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 4. Single-quoted string literal `'...'` (with `''`, plus `\` escapes on MySQL)
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if target == Dialect::MySql && bytes[i] == b'\\' && i + 1 < len {
+                    i = advance_after_escape(bytes, i);
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 5. Double-quoted identifier / string `"..."` (with `""`, plus `\` escapes on MySQL)
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if target == Dialect::MySql && bytes[i] == b'\\' && i + 1 < len {
+                    i = advance_after_escape(bytes, i);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    if i < len && bytes[i] == b'"' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 6. Backtick-quoted identifier `` `...` `` (with `` `` `` escape)
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'`' {
+                    i += 1;
+                    if i < len && bytes[i] == b'`' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // 7. `?` placeholder or `??` literal question-mark escape
+        if b == b'?' {
+            if i + 1 < len && bytes[i + 1] == b'?' {
+                out.push('?');
+                i += 2;
+                continue;
+            }
+            if style == PlaceholderStyle::Dollar {
+                return Err(Error::configuration(
+                    "cannot mix `?` and `$N` placeholders in the same SQL query",
+                ));
+            }
+            style = PlaceholderStyle::Question;
+            if q_index >= args.len() {
+                return Err(Error::configuration(
+                    format!(
+                    "SQL query has more `?` placeholders than bound arguments ({})",
+                    args.len()
+                ),
+                ));
+            }
+            out_args.push(args[q_index].clone());
+            q_index += 1;
+            match target {
+                Dialect::Postgres => {
+                    out.push('$');
+                    out.push_str(q_index.to_string().as_str());
+                }
+                Dialect::MySql => out.push('?'),
+            }
+            i += 1;
+            continue;
+        }
+
+        // 8. `$N` positional placeholder OR `$tag$...$tag$` dollar-quoted string
+        if b == b'$' {
+            if let Some(tag_end) = match_dollar_quote_tag(bytes, i) {
+                let tag = &sql[i..=tag_end];
+                let start = i;
+                i = tag_end + 1;
+                let rest = &sql[i..];
+                if let Some(rel_pos) = rest.find(tag) {
+                    i += rel_pos + tag.len();
+                } else {
+                    i = len;
+                }
+                out.push_str(&sql[start..i]);
+                continue;
+            }
+
+            // Positional `$N` must not be attached to leading or trailing identifier chars
+            if i + 1 < len
+                && bytes[i + 1].is_ascii_digit()
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                let mut end = i + 1;
+                while end < len && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == len || !is_ident_char(bytes[end]) {
+                    if style == PlaceholderStyle::Question {
+                        return Err(Error::configuration(
+                            "cannot mix `?` and `$N` placeholders in the same SQL query",
+                        ));
+                    }
+                    style = PlaceholderStyle::Dollar;
+                    let num_str = &sql[i + 1..end];
+                    let pos: usize = num_str.parse::<usize>().map_err(|_| {
+                        Error::configuration(format!("invalid placeholder `${}`", num_str))
+                    })?;
+                    if pos == 0 || pos > args.len() {
+                        return Err(Error::configuration(
+                            format!(
+                            "placeholder `${}` out of range for {} bound arguments",
+                            pos,
+                            args.len()
+                        ),
+                        ));
+                    }
+                    used_dollar[pos - 1] = true;
+                    match target {
+                        Dialect::Postgres => out.push_str(&sql[i..end]),
+                        Dialect::MySql => {
+                            out.push('?');
+                            out_args.push(args[pos - 1].clone());
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // Copy UTF-8 character verbatim
+        let next = i + utf8_char_len(b).min(len - i);
+        out.push_str(&sql[i..next]);
+        i = next;
+    }
+
+    match style {
+        PlaceholderStyle::Question => {
+            if q_index != args.len() {
+                return Err(Error::configuration(
+                    format!(
+                    "SQL query has {} `?` placeholder(s), but {} argument(s) were bound",
+                    q_index,
+                    args.len()
+                ),
+                ));
+            }
+            Ok((out, out_args))
+        }
+        PlaceholderStyle::Dollar => {
+            for (idx, &was_used) in used_dollar.iter().enumerate() {
+                if !was_used {
+                    return Err(Error::configuration(
+                        format!(
+                        "bound argument ${} is not referenced in SQL query",
+                        idx + 1
+                    ),
+                    ));
+                }
+            }
+            match target {
+                Dialect::Postgres => Ok((out, args.to_vec())),
+                Dialect::MySql => Ok((out, out_args)),
+            }
+        }
+        PlaceholderStyle::None => {
+            if !args.is_empty() {
+                return Err(Error::configuration(
+                    format!(
+                    "SQL query has 0 placeholders, but {} argument(s) were bound",
+                    args.len()
+                ),
+                ));
+            }
+            Ok((out, Vec::new()))
+        }
+    }
+}
+
+/// Lexically splits a `;`-delimited SQL script into individual non-empty
+/// statements, skipping strings, quoted identifiers, dollar-quoted strings, and
+/// comments.
+pub(crate) fn split_sql_statements(sql: &str, dialect: Dialect) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut stmts: Vec<String> = Vec::new();
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if dialect == Dialect::MySql && b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth: usize = 1;
+            while i < len && depth > 0 {
+                if dialect == Dialect::Postgres
+                    && bytes[i] == b'/'
+                    && i + 1 < len
+                    && bytes[i + 1] == b'*'
+                {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (b == b'E' || b == b'e')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i = advance_after_escape(bytes, i);
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            let backslash = dialect == Dialect::MySql && quote != b'`';
+            i += 1;
+            while i < len {
+                if backslash && bytes[i] == b'\\' && i + 1 < len {
+                    i = advance_after_escape(bytes, i);
+                } else if bytes[i] == quote {
+                    i += 1;
+                    if i < len && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += utf8_char_len(bytes[i]).min(len - i);
+                }
+            }
+            continue;
+        }
+        if b == b'$' {
+            if let Some(tag_end) = match_dollar_quote_tag(bytes, i) {
+                let tag = &sql[i..=tag_end];
+                i = tag_end + 1;
+                if let Some(rel_pos) = sql[i..].find(tag) {
+                    i += rel_pos + tag.len();
+                } else {
+                    i = len;
+                }
+                continue;
+            }
+        }
+        if b == b';' {
+            let trimmed = sql[seg_start..i].trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed.to_string());
+            }
+            i += 1;
+            seg_start = i;
+            continue;
+        }
+        i += utf8_char_len(b).min(len - i);
+    }
+
+    let tail = sql[seg_start..len].trim();
+    if !tail.is_empty() {
+        stmts.push(tail.to_string());
+    }
+    stmts
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn advance_after_escape(bytes: &[u8], backslash_pos: usize) -> usize {
+    let next = backslash_pos + 1;
+    if next >= bytes.len() {
+        return bytes.len();
+    }
+    let ch_len = utf8_char_len(bytes[next]);
+    let end = next + ch_len;
+    if end <= bytes.len() { end } else { bytes.len() }
+}
+
+fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 1 >= len || bytes[start] != b'$' {
+        return None;
+    }
+    if bytes[start + 1] == b'$' {
+        return Some(start + 1);
+    }
+    if !(bytes[start + 1].is_ascii_alphabetic() || bytes[start + 1] == b'_') {
+        return None;
+    }
+    let mut j = start + 2;
+    while j < len {
+        let c = bytes[j];
+        if c == b'$' {
+            return Some(j);
+        }
+        if !(c.is_ascii_alphanumeric() || c == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}

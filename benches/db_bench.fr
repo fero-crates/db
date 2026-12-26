@@ -1,0 +1,87 @@
+// Benchmarks for SQL placeholder rebinding, QueryBuilder rendering, and FromRow decoding.
+
+use std::{hint::black_box, sync::Arc};
+
+use db::{Column, Dialect, FromRow, QueryBuilder, Row, Value, rebind_sql};
+
+#[derive(db::FromRow)]
+struct BenchUser {
+    id: i64,
+    name: String,
+    active: bool,
+    score: f64,
+}
+
+#[bench]
+fn bench_rebind_question_to_pg() {
+    let sql = "SELECT id, name FROM users WHERE org_id = ? AND status = ? AND note != '?' AND meta ?? 'vip' -- comment ?";
+    let args = vec![Value::I64(42), Value::Text("active".to_string())];
+    let res = rebind_sql(
+        black_box(sql),
+        black_box(args.as_slice()),
+        Dialect::Postgres,
+    )
+    .unwrap();
+    black_box(res);
+}
+
+#[bench]
+fn bench_rebind_dollar_to_mysql() {
+    let sql = "SELECT id, name FROM users WHERE (owner = $1 OR reviewer = $1) AND status = $2";
+    let args = vec![Value::I64(99), Value::Text("open".to_string())];
+    let res = rebind_sql(black_box(sql), black_box(args.as_slice()), Dialect::MySql).unwrap();
+    black_box(res);
+}
+
+#[bench]
+fn bench_query_builder_in_clause() {
+    let mut qb = QueryBuilder::new("SELECT * FROM items WHERE id IN (");
+    {
+        let mut sep = qb.separated(", ");
+        for i in 0i64..16 {
+            sep.push_bind(i);
+        }
+    }
+    qb.push(")");
+    let out = qb.render(Dialect::Postgres);
+    black_box(out);
+}
+
+#[bench]
+fn bench_from_row_decode() {
+    let cols = Arc::new(
+        vec![
+        Column {
+            name: "id".to_string(),
+            type_name: "INT8".to_string(),
+            ordinal: 0,
+        },
+        Column {
+            name: "name".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 1,
+        },
+        Column {
+            name: "active".to_string(),
+            type_name: "BOOL".to_string(),
+            ordinal: 2,
+        },
+        Column {
+            name: "score".to_string(),
+            type_name: "FLOAT8".to_string(),
+            ordinal: 3,
+        },
+    ],
+    );
+    let row = Row::new(
+        cols,
+        vec![
+            Value::I64(101),
+            Value::Text("alice".to_string()),
+            Value::Bool(true),
+            Value::F64(98.5),
+        ],
+    );
+    let user = BenchUser::from_row(black_box(&row)).unwrap();
+    black_box(user);
+}

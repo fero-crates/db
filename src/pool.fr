@@ -1,0 +1,809 @@
+// Concrete async connection pool, RAII pooled connection handle, and
+// transaction guard managing any `PoolConnection` driver.
+
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant, timeout, timeout_at},
+};
+
+use crate::{
+    error::{Error, Result},
+    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    rebind::Dialect,
+    value::{Row, Value},
+};
+
+/// Configuration for creating a connection [`Pool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolOptions {
+    max_connections: usize,
+    min_connections: usize,
+    acquire_timeout: Duration,
+    idle_timeout: Option<Duration>,
+    max_lifetime: Option<Duration>,
+    test_before_acquire: bool,
+}
+
+impl Default for PoolOptions {
+    fn default() -> PoolOptions {
+        PoolOptions::new()
+    }
+}
+
+impl PoolOptions {
+    /// Returns default pool options (`max_connections = 10`,
+    /// `min_connections = 0`, `acquire_timeout = 30s`, `idle_timeout = 10m`,
+    /// `max_lifetime = 30m`, `test_before_acquire = true`).
+    pub fn new() -> PoolOptions {
+        PoolOptions {
+            max_connections: 10,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(30),
+            idle_timeout: Some(Duration::from_secs(600)),
+            max_lifetime: Some(Duration::from_secs(1800)),
+            test_before_acquire: true,
+        }
+    }
+
+    /// Sets the maximum number of open connections managed by the pool (minimum 1).
+    pub fn max_connections(mut self, max: usize) -> PoolOptions {
+        self.max_connections = if max == 0 { 1 } else { max };
+        self
+    }
+
+    /// Sets the minimum number of connections eagerly opened when creating the
+    /// pool. Note that `connect` always opens at least 1 connection eagerly to
+    /// verify connectivity and credentials up front.
+    pub fn min_connections(mut self, min: usize) -> PoolOptions {
+        self.min_connections = min;
+        self
+    }
+
+    /// Sets the maximum time to wait for a connection to become available (also
+    /// bounds initial startup connection establishment).
+    pub fn acquire_timeout(mut self, timeout: Duration) -> PoolOptions {
+        self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum time an idle connection may sit unused before eviction.
+    pub fn idle_timeout(mut self, timeout: Option<Duration>) -> PoolOptions {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum total lifetime of a connection before eviction.
+    pub fn max_lifetime(mut self, lifetime: Option<Duration>) -> PoolOptions {
+        self.max_lifetime = lifetime;
+        self
+    }
+
+    /// Controls whether idle connections are pinged before being handed out.
+    pub fn test_before_acquire(mut self, enabled: bool) -> PoolOptions {
+        self.test_before_acquire = enabled;
+        self
+    }
+
+    /// Returns the configured maximum connection limit.
+    pub fn get_max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// Returns the configured minimum connection count.
+    pub fn get_min_connections(&self) -> usize {
+        self.min_connections
+    }
+
+    /// Returns the configured acquire timeout.
+    pub fn get_acquire_timeout(&self) -> Duration {
+        self.acquire_timeout
+    }
+}
+
+/// Point-in-time snapshot of [`Pool`] utilization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Total connections currently open or being opened (active + idle).
+    pub size: usize,
+    /// Number of idle connections ready in the pool queue.
+    pub idle: usize,
+    /// Configured maximum connection limit.
+    pub max_connections: usize,
+    /// Whether [`Pool::close`] has been called.
+    pub is_closed: bool,
+}
+
+/// Low-level driver connection contract managed by [`Pool`].
+pub trait PoolConnection: Send + 'static {
+    /// SQL dialect implemented by this connection.
+    fn dialect(&self) -> Dialect;
+
+    /// Verifies that the connection is still alive.
+    fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<()>>;
+
+    /// Returns `true` if the connection is broken or stuck inside an open
+    /// transaction and must be discarded rather than returned to the pool.
+    fn is_dirty(&self) -> bool;
+
+    /// Executes a non-row-returning SQL statement.
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>>;
+
+    /// Executes a SQL query and returns all rows.
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>>;
+
+    /// Starts a database transaction on this connection.
+    fn begin<'a>(&'a mut self) -> BoxFuture<'a, Result<()>>;
+
+    /// Commits the current database transaction.
+    fn commit<'a>(&'a mut self) -> BoxFuture<'a, Result<()>>;
+
+    /// Rolls back the current database transaction.
+    fn rollback<'a>(&'a mut self) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Type-erased async connection factory used by [`Pool`] to open fresh driver
+/// connections on demand.
+pub type ConnOpener =
+    Arc<Box<dyn Fn() -> BoxFuture<'static, Result<Box<dyn PoolConnection>>> + Send + Sync>>;
+
+struct IdleConn {
+    conn: Box<dyn PoolConnection>,
+    created_at: Instant,
+    idle_since: Instant,
+}
+
+struct PoolState {
+    idle: VecDeque<IdleConn>,
+    size: usize,
+    closed: bool,
+    waiters: VecDeque<(u64, Waker)>,
+    next_waiter_id: u64,
+}
+
+struct PoolInner {
+    dialect: Dialect,
+    opener: ConnOpener,
+    config: PoolOptions,
+    state: Mutex<PoolState>,
+}
+
+fn lock_state(mu: &Mutex<PoolState>) -> MutexGuard<PoolState> {
+    mu.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII slot reservation guard ensuring `st.size` is decremented and a waiting
+/// task is woken even if `acquire()` is cancelled or returns early while
+/// pinging or opening a connection.
+struct SlotGuard {
+    pool: Arc<PoolInner>,
+    armed: bool,
+}
+
+impl SlotGuard {
+    fn new(pool: Arc<PoolInner>) -> SlotGuard {
+        SlotGuard { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let next_waker = {
+            let mut st = lock_state(&self.pool.state);
+            st.size = st.size.saturating_sub(1);
+            st.waiters.pop_front().map(|(_, w)| w)
+        };
+        if let Some(w) = next_waker {
+            w.wake();
+        }
+    }
+}
+
+/// Future that registers its waker **under** `Mutex<PoolState>` only when the
+/// pool is still open, empty of idle connections, and at `max_connections` —
+/// eliminating lost wakeups on `Pool::close()` and `PoolConn::drop`.
+struct WaitForSlot {
+    pool: Arc<PoolInner>,
+    id: u64,
+    registered: bool,
+}
+
+impl Unpin for WaitForSlot {}
+
+impl Future for WaitForSlot {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        let this = Pin::get_mut(self);
+        let mut st = lock_state(&this.pool.state);
+        if st.closed || !st.idle.is_empty() || st.size < this.pool.config.max_connections {
+            if this.registered {
+                let id = this.id;
+                st.waiters.retain(|(wid, _)| *wid != id);
+                this.registered = false;
+            }
+            return Poll::Ready(());
+        }
+        let waker = cx.waker().clone();
+        if this.registered {
+            let mut updated = false;
+            for (wid, existing) in st.waiters.iter_mut() {
+                if *wid == this.id {
+                    *existing = waker.clone();
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                st.waiters.push_back((this.id, waker));
+            }
+        } else {
+            let id = st.next_waiter_id;
+            st.next_waiter_id = st.next_waiter_id.wrapping_add(1);
+            this.id = id;
+            this.registered = true;
+            st.waiters.push_back((id, waker));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitForSlot {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let forward_waker = {
+            let mut st = lock_state(&self.pool.state);
+            let id = self.id;
+            st.waiters.retain(|(wid, _)| *wid != id);
+            // If a slot became available right before this waiter was dropped/timed out,
+            // forward the wakeup to the next waiter so no task starves.
+            if st.closed || !st.idle.is_empty() || st.size < self.pool.config.max_connections {
+                st.waiters.pop_front().map(|(_, w)| w)
+            } else {
+                None
+            }
+        };
+        if let Some(w) = forward_waker {
+            w.wake();
+        }
+    }
+}
+
+/// Asynchronous, cheaply cloneable database connection pool.
+#[derive(Clone)]
+pub struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+enum AcquireStep {
+    Idle(IdleConn),
+    OpenNew,
+    Wait,
+    Closed,
+}
+
+impl Pool {
+    /// Opens a [`Pool`] using a driver-supplied [`ConnOpener`] and
+    /// [`PoolOptions`].
+    pub async fn connect_with_opener(
+        dialect: Dialect,
+        config: PoolOptions,
+        opener: ConnOpener,
+    ) -> Result<Pool> {
+        let mut cfg = config;
+        if cfg.max_connections == 0 {
+            cfg.max_connections = 1;
+        }
+        if cfg.min_connections > cfg.max_connections {
+            cfg.min_connections = cfg.max_connections;
+        }
+        let inner = Arc::new(PoolInner {
+            dialect,
+            opener: opener.clone(),
+            config: cfg.clone(),
+            state: Mutex::new(PoolState {
+                idle: VecDeque::new(),
+                size: 0,
+                closed: false,
+                waiters: VecDeque::new(),
+                next_waiter_id: 1,
+            }),
+        });
+        let pool = Pool { inner };
+        let initial = if cfg.min_connections > 0 {
+            cfg.min_connections
+        } else {
+            1
+        };
+        for _ in 0..initial {
+            let conn = match timeout(cfg.acquire_timeout, (&*opener)()).await {
+                Ok(res) => res?,
+                Err(_) => return Err(Error::pool_timeout()),
+            };
+            let now = Instant::now();
+            let mut st = lock_state(&pool.inner.state);
+            st.idle.push_back(IdleConn {
+                conn,
+                created_at: now,
+                idle_since: now,
+            });
+            st.size += 1;
+        }
+        Ok(pool)
+    }
+
+    /// Returns the SQL [`Dialect`] of this pool.
+    pub fn dialect(&self) -> Dialect {
+        self.inner.dialect
+    }
+
+    /// Returns a snapshot of current pool utilization.
+    pub fn stats(&self) -> PoolStats {
+        let st = lock_state(&self.inner.state);
+        PoolStats {
+            size: st.size,
+            idle: st.idle.len(),
+            max_connections: self.inner.config.max_connections,
+            is_closed: st.closed,
+        }
+    }
+
+    /// Marks the pool closed, drops all idle connections, and wakes any waiting
+    /// tasks with [`ErrorKind::PoolClosed`](crate::ErrorKind::PoolClosed).
+    pub fn close(&self) {
+        let (dropped_conns, waiters) = {
+            let mut st = lock_state(&self.inner.state);
+            st.closed = true;
+            let dropped = st.idle.len();
+            let mut conns = Vec::with_capacity(dropped);
+            while let Some(c) = st.idle.pop_front() {
+                conns.push(c);
+            }
+            st.size = st.size.saturating_sub(dropped);
+            let mut ws = Vec::with_capacity(st.waiters.len());
+            while let Some((_, w)) = st.waiters.pop_front() {
+                ws.push(w);
+            }
+            (conns, ws)
+        };
+        // Drop idle connections and wake waiters outside the mutex.
+        drop(dropped_conns);
+        for w in waiters.into_iter() {
+            w.wake();
+        }
+    }
+
+    /// Checks out a connection from the pool, opening a new one if below
+    /// `max_connections` or waiting up to `acquire_timeout`.
+    pub async fn acquire(&self) -> Result<PoolConn> {
+        let deadline = Instant::now() + self.inner.config.acquire_timeout;
+
+        loop {
+            let (step, expired_conns) =
+                {
+                    let mut st = lock_state(&self.inner.state);
+                    let mut expired: Vec<IdleConn> = Vec::new();
+                    if st.closed {
+                        (AcquireStep::Closed, expired)
+                    } else {
+                        let now = Instant::now();
+                        let mut picked: Option<IdleConn> = None;
+                        while let Some(cand) = st.idle.pop_back() {
+                            let expired_idle = self.inner.config.idle_timeout.is_some_and(|t| {
+                                now.saturating_duration_since(cand.idle_since) >= t
+                            });
+                            let expired_life = self.inner.config.max_lifetime.is_some_and(|t| {
+                                now.saturating_duration_since(cand.created_at) >= t
+                            });
+                            if expired_idle || expired_life || cand.conn.is_dirty() {
+                                st.size = st.size.saturating_sub(1);
+                                expired.push(cand);
+                            } else {
+                                picked = Some(cand);
+                                break;
+                            }
+                        }
+                        if let Some(c) = picked {
+                            (AcquireStep::Idle(c), expired)
+                        } else if st.size < self.inner.config.max_connections {
+                            st.size += 1;
+                            (AcquireStep::OpenNew, expired)
+                        } else {
+                            (AcquireStep::Wait, expired)
+                        }
+                    }
+                };
+            // Drop expired/dirty connections outside the mutex.
+            drop(expired_conns);
+
+            match step {
+                AcquireStep::Closed => return Err(Error::pool_closed()),
+                AcquireStep::Idle(mut idle) => {
+                    let mut slot = SlotGuard::new(self.inner.clone());
+                    if self.inner.config.test_before_acquire {
+                        match timeout_at(deadline, idle.conn.ping()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                drop(idle);
+                                drop(slot);
+                                continue;
+                            }
+                            Err(_) => {
+                                drop(idle);
+                                drop(slot);
+                                return Err(Error::pool_timeout());
+                            }
+                        }
+                    }
+                    slot.disarm();
+                    return Ok(PoolConn {
+                        conn: Some(idle.conn),
+                        created_at: idle.created_at,
+                        pool: self.inner.clone(),
+                        dirty: false,
+                    });
+                }
+                AcquireStep::OpenNew => {
+                    let mut slot = SlotGuard::new(self.inner.clone());
+                    let fut = (&*self.inner.opener)();
+                    let connect_res = timeout_at(deadline, fut).await;
+                    match connect_res {
+                        Ok(Ok(conn)) => {
+                            let closed = {
+                                let st = lock_state(&self.inner.state);
+                                st.closed
+                            };
+                            if closed {
+                                drop(conn);
+                                drop(slot);
+                                return Err(Error::pool_closed());
+                            }
+                            slot.disarm();
+                            return Ok(PoolConn {
+                                conn: Some(conn),
+                                created_at: Instant::now(),
+                                pool: self.inner.clone(),
+                                dirty: false,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            drop(slot);
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            drop(slot);
+                            return Err(Error::pool_timeout());
+                        }
+                    }
+                }
+                AcquireStep::Wait => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::pool_timeout());
+                    }
+                    let waiter = WaitForSlot {
+                        pool: self.inner.clone(),
+                        id: 0,
+                        registered: false,
+                    };
+                    if timeout_at(deadline, waiter).await.is_err() {
+                        return Err(Error::pool_timeout());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acquires a connection and starts a database [`Transaction`].
+    pub async fn begin(&self) -> Result<Transaction> {
+        let mut conn = self.acquire().await?;
+        let dialect = conn.dialect();
+        if let Err(e) = conn.begin_inner().await {
+            conn.mark_dirty();
+            return Err(e);
+        }
+        Ok(Transaction {
+            conn: Some(conn),
+            dialect,
+            finished: false,
+        })
+    }
+}
+
+/// A connection checked out from a [`Pool`]. Automatically returns to the pool
+/// when dropped (or is discarded if marked dirty or past `max_lifetime`).
+pub struct PoolConn {
+    conn: Option<Box<dyn PoolConnection>>,
+    created_at: Instant,
+    pool: Arc<PoolInner>,
+    dirty: bool,
+}
+
+impl PoolConn {
+    /// Returns the SQL [`Dialect`] of this connection.
+    pub fn dialect(&self) -> Dialect {
+        self.pool.dialect
+    }
+
+    /// Marks this connection as broken/unclean so it will be discarded on drop.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Pings the underlying connection to verify liveness.
+    pub async fn ping(&mut self) -> Result<()> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        let res = c.ping().await;
+        if let Err(ref e) = res {
+            if e.is_connection_broken() {
+                self.dirty = true;
+            }
+        }
+        res
+    }
+
+    async fn begin_inner(&mut self) -> Result<()> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        c.begin().await
+    }
+
+    async fn commit_inner(&mut self) -> Result<()> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        c.commit().await
+    }
+
+    async fn rollback_inner(&mut self) -> Result<()> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        c.rollback().await
+    }
+
+    pub(crate) async fn execute_inner(
+        &mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> Result<ExecuteResult> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        let res = c.execute_raw(sql, args).await;
+        if let Err(ref e) = res {
+            if e.is_connection_broken() {
+                self.dirty = true;
+            }
+        }
+        res
+    }
+
+    pub(crate) async fn fetch_all_inner(
+        &mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> Result<Vec<Row>> {
+        let Some(ref mut c) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        let res = c.fetch_all_raw(sql, args).await;
+        if let Err(ref e) = res {
+            if e.is_connection_broken() {
+                self.dirty = true;
+            }
+        }
+        res
+    }
+}
+
+impl Drop for PoolConn {
+    fn drop(&mut self) {
+        let Some(c) = self.conn.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let expired_life = self
+            .pool
+            .config
+            .max_lifetime
+            .is_some_and(|t| now.saturating_duration_since(self.created_at) >= t);
+        let conn_dirty = c.is_dirty();
+        let mut discarded: Option<Box<dyn PoolConnection>> = None;
+        let next_waker = {
+            let mut st = lock_state(&self.pool.state);
+            if self.dirty || conn_dirty || st.closed || expired_life {
+                st.size = st.size.saturating_sub(1);
+                discarded = Some(c);
+            } else {
+                st.idle.push_back(IdleConn {
+                    conn: c,
+                    created_at: self.created_at,
+                    idle_since: now,
+                });
+            }
+            st.waiters.pop_front().map(|(_, w)| w)
+        };
+        // Drop any discarded connection and wake the next waiter outside the mutex.
+        drop(discarded);
+        if let Some(w) = next_waker {
+            w.wake();
+        }
+    }
+}
+
+/// An active SQL transaction backed by a pooled connection.
+///
+/// If dropped without calling [`Transaction::commit`] or
+/// [`Transaction::rollback`], the underlying connection is discarded so the
+/// server automatically rolls back the uncommitted transaction and the pool
+/// never hands out a connection stuck inside an open transaction.
+pub struct Transaction {
+    conn: Option<PoolConn>,
+    dialect: Dialect,
+    finished: bool,
+}
+
+impl Transaction {
+    /// Returns the SQL [`Dialect`] of this transaction.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    /// Commits the transaction and returns the underlying connection to the pool.
+    pub async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let Some(mut conn) = self.conn.take() else {
+            return Err(Error::pool_closed());
+        };
+        let res = conn.commit_inner().await;
+        if res.is_err() {
+            conn.mark_dirty();
+        }
+        res
+    }
+
+    /// Explicitly rolls back the transaction and returns the clean connection
+    /// to the pool.
+    pub async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        let Some(mut conn) = self.conn.take() else {
+            return Err(Error::pool_closed());
+        };
+        let res = conn.rollback_inner().await;
+        if res.is_err() {
+            conn.mark_dirty();
+        }
+        res
+    }
+
+    pub(crate) async fn execute_inner(
+        &mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> Result<ExecuteResult> {
+        let Some(ref mut conn) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        conn.execute_inner(sql, args).await
+    }
+
+    pub(crate) async fn fetch_all_inner(
+        &mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> Result<Vec<Row>> {
+        let Some(ref mut conn) = self.conn else {
+            return Err(Error::pool_closed());
+        };
+        conn.fetch_all_inner(sql, args).await
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(ref mut c) = self.conn {
+                c.dirty = true;
+            }
+        }
+    }
+}
+
+// --- Executor implementations for &Pool, &mut PoolConn, &mut Transaction ----
+
+impl<'p> Executor for &'p Pool {
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        let pool = (*self).clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.execute_inner(sql, args).await
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        let pool = (*self).clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.fetch_all_inner(sql, args).await
+        })
+    }
+}
+
+impl<'p> Executor for &'p mut PoolConn {
+    fn dialect(&self) -> Dialect {
+        self.pool.dialect
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move { self.execute_inner(sql, args).await })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move { self.fetch_all_inner(sql, args).await })
+    }
+}
+
+impl<'p> Executor for &'p mut Transaction {
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move { self.execute_inner(sql, args).await })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move { self.fetch_all_inner(sql, args).await })
+    }
+}

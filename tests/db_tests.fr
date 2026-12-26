@@ -1,0 +1,1853 @@
+// Integration and mock-wire-server E2E tests for `db`.
+
+use std::sync::Arc;
+
+use db::{Column, Dialect, ErrorKind, FromRow, QueryBuilder, Row, Value, rebind_sql};
+
+#[derive(Debug, PartialEq, db::FromRow)]
+struct Address {
+    city: String,
+    #[db(default)]
+    zip: String,
+}
+
+#[derive(Debug, PartialEq, db::FromRow)]
+struct UserRow {
+    id: i64,
+    #[db(rename = "full_name")]
+    name: String,
+    #[db(default)]
+    bio: String,
+    #[db(skip)]
+    local_flag: bool,
+    #[db(flatten)]
+    address: Address,
+}
+
+#[test]
+fn test_rebind_question_to_postgres() {
+    let sql = "SELECT * FROM items WHERE name = ? AND note = '?' AND \"col?\" = ? AND tag = $q$?$q$ AND meta ?? 'k' AND raw = E'a\\'?b' -- ignore ?\n /* outer ? /* inner ? */ still ? */ AND active = ?";
+    let args = vec![
+        Value::Text("a".to_string()),
+        Value::I64(2),
+        Value::Bool(true),
+    ];
+    let (pg_sql, pg_args) = rebind_sql(sql, args.as_slice(), Dialect::Postgres).unwrap();
+    assert_eq!(
+        pg_sql,
+        "SELECT * FROM items WHERE name = $1 AND note = '?' AND \"col?\" = $2 AND tag = $q$?$q$ AND meta ? 'k' AND raw = E'a\\'?b' -- ignore ?\n /* outer ? /* inner ? */ still ? */ AND active = $3"
+    );
+    assert_eq!(pg_args, args);
+}
+
+#[test]
+fn test_rebind_dollar_to_mysql_reorder_and_duplicate() {
+    let sql = "SELECT `a$1`, '$1' FROM users WHERE (owner = $2 OR backup = $2) AND org = $1 -- $9";
+    let args = vec![Value::I64(10), Value::Text("alice".to_string())];
+    let (my_sql, my_args) = rebind_sql(sql, args.as_slice(), Dialect::MySql).unwrap();
+    assert_eq!(
+        my_sql,
+        "SELECT `a$1`, '$1' FROM users WHERE (owner = ? OR backup = ?) AND org = ? -- $9"
+    );
+    assert_eq!(
+        my_args,
+        vec![
+            Value::Text("alice".to_string()),
+            Value::Text("alice".to_string()),
+            Value::I64(10),
+        ]
+    );
+}
+
+#[test]
+fn test_rebind_error_cases() {
+    // Mixing ? and $1
+    let err = rebind_sql(
+        "SELECT * FROM t WHERE a = ? AND b = $1",
+        &[Value::I64(1), Value::I64(2)],
+        Dialect::Postgres,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+
+    // Too few args for ?
+    let err = rebind_sql("SELECT ?, ?", &[Value::I64(1)], Dialect::Postgres).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+
+    // Too many args for ?
+    let err = rebind_sql(
+        "SELECT ?",
+        &[Value::I64(1), Value::I64(2)],
+        Dialect::Postgres,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+
+    // $0 invalid
+    let err = rebind_sql("SELECT $0", &[Value::I64(1)], Dialect::MySql).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+
+    // $3 out of bounds
+    let err = rebind_sql("SELECT $3", &[Value::I64(1)], Dialect::MySql).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+}
+
+#[test]
+fn test_query_builder_pg_and_mysql() {
+    let mut qb = QueryBuilder::new("SELECT id, name FROM users WHERE id IN (");
+    {
+        let mut sep = qb.separated(", ");
+        for id in [1i64, 2, 3] {
+            sep.push_bind(id);
+        }
+    }
+    qb.push(") AND role = ").push_bind("admin");
+
+    let (pg_sql, pg_args) = qb.render(Dialect::Postgres);
+    assert_eq!(
+        pg_sql,
+        "SELECT id, name FROM users WHERE id IN ($1, $2, $3) AND role = $4"
+    );
+    assert_eq!(pg_args.len(), 4);
+
+    let (my_sql, my_args) = qb.render(Dialect::MySql);
+    assert_eq!(
+        my_sql,
+        "SELECT id, name FROM users WHERE id IN (?, ?, ?) AND role = ?"
+    );
+    assert_eq!(my_args, pg_args);
+}
+
+#[test]
+fn test_derive_from_row_and_tuples() {
+    let cols = Arc::new(
+        vec![
+        Column {
+            name: "id".to_string(),
+            type_name: "INT8".to_string(),
+            ordinal: 0,
+        },
+        Column {
+            name: "full_name".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 1,
+        },
+        Column {
+            name: "bio".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 2,
+        },
+        Column {
+            name: "city".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 3,
+        },
+    ],
+    );
+    let row = Row::new(
+        cols,
+        vec![
+            Value::I64(7),
+            Value::Text("Alice".to_string()),
+            Value::Null,
+            Value::Text("Tokyo".to_string()),
+        ],
+    );
+
+    let user = UserRow::from_row(&row).unwrap();
+    assert_eq!(
+        user,
+        UserRow {
+            id: 7,
+            name: "Alice".to_string(),
+            bio: String::new(),
+            local_flag: false,
+            address: Address {
+                city: "Tokyo".to_string(),
+                zip: String::new(),
+            },
+        }
+    );
+
+    let tup: (i64, String) = FromRow::from_row(&row).unwrap();
+    assert_eq!(tup, (7, "Alice".to_string()));
+}
+
+#[derive(Debug, PartialEq, db::FromRow)]
+struct GenericHolder<T> {
+    val: T,
+}
+
+#[test]
+fn test_rebind_mysql_escapes_comments_ident_boundaries_and_unused_args() {
+    // MySQL backslash escape inside single quotes and double quotes
+    let (my_sql, my_args) = rebind_sql(
+        "SELECT * FROM t WHERE a = 'it\\'s ?' AND b = \"say \\\"?\\\"\" AND c = ?",
+        &[Value::I64(9)],
+        Dialect::MySql,
+    )
+    .unwrap();
+    assert_eq!(
+        my_sql,
+        "SELECT * FROM t WHERE a = 'it\\'s ?' AND b = \"say \\\"?\\\"\" AND c = ?"
+    );
+    assert_eq!(my_args, vec![Value::I64(9)]);
+
+    // MySQL # line comment & non-nested /* */ comment
+    let (my_sql2, _) = rebind_sql(
+        "SELECT * FROM t WHERE a = ? # ignore ?\n /* /* */ AND b = ?",
+        &[Value::I64(1), Value::I64(2)],
+        Dialect::MySql,
+    )
+    .unwrap();
+    assert_eq!(
+        my_sql2,
+        "SELECT * FROM t WHERE a = ? # ignore ?\n /* /* */ AND b = ?"
+    );
+
+    // $1foo identifier is NOT split into ?foo; multi-byte UTF-8 after E'\...' works
+    let (pg_sql, _) = rebind_sql(
+        "SELECT $1foo, E'\\é?' FROM t WHERE id = ?",
+        &[Value::I64(5)],
+        Dialect::Postgres,
+    )
+    .unwrap();
+    assert_eq!(pg_sql, "SELECT $1foo, E'\\é?' FROM t WHERE id = $1");
+
+    // Unused $2 bound argument returns Configuration error
+    let err = rebind_sql("SELECT $1", &[Value::I64(1), Value::I64(2)], Dialect::MySql).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+}
+
+#[test]
+fn test_value_numeric_bounds_generic_derive_and_mismatched_row() {
+    use db::FromValue;
+
+    assert_eq!(i8::from_value(&Value::I16(-12)).unwrap(), -12i8);
+    assert_eq!(u8::from_value(&Value::I32(255)).unwrap(), 255u8);
+    assert_eq!(u16::from_value(&Value::I64(60_000)).unwrap(), 60_000u16);
+    assert!(u8::from_value(&Value::I32(300)).is_err());
+
+    // f64 -> f32 overflow returns ColumnDecode instead of inf
+    assert_eq!(
+        f32::from_value(&Value::F64(f64::MAX)).unwrap_err().kind(),
+        ErrorKind::ColumnDecode
+    );
+    assert_eq!(f32::from_value(&Value::U64(42)).unwrap(), 42.0f32);
+
+    // Generic #[derive(FromRow)] struct with T: FromValue
+    let cols = Arc::new(
+        vec![
+        Column {
+            name: "val".to_string(),
+            type_name: "INT8".to_string(),
+            ordinal: 0,
+        },
+        Column {
+            name: "missing_val".to_string(),
+            type_name: "TEXT".to_string(),
+            ordinal: 1,
+        },
+    ],
+    );
+    // Mismatched lengths: 2 columns, 1 value -> safe ColumnNotFound instead of panic
+    let row = Row::new(cols, vec![Value::I64(123)]);
+    let holder = GenericHolder::<i64>::from_row(&row).unwrap();
+    assert_eq!(holder.val, 123);
+    assert!(!row.has_column("missing_val"));
+    assert_eq!(
+        row.get_raw("missing_val").unwrap_err().kind(),
+        ErrorKind::ColumnNotFound
+    );
+}
+
+#[cfg(feature = "chrono")]
+#[test]
+fn test_chrono_value_conversions() {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    use db::{FromValue, IntoValue};
+
+    let d = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+    let dv = d.into_value().unwrap();
+    assert_eq!(dv, Value::Date("2026-12-26".to_string()));
+    assert_eq!(NaiveDate::from_value(&dv).unwrap(), d);
+
+    let t = NaiveTime::from_hms_opt(14, 30, 5).unwrap();
+    let tv = t.into_value().unwrap();
+    assert_eq!(NaiveTime::from_value(&tv).unwrap(), t);
+
+    let dt = NaiveDateTime::new(d, t);
+    let dtv = dt.into_value().unwrap();
+    assert_eq!(NaiveDateTime::from_value(&dtv).unwrap(), dt);
+
+    // PG-style timestamptz with +00 short offset and +0530 4-digit offset
+    let pg_ts = Value::TimestampTz("2026-12-26 14:30:05+00".to_string());
+    let utc = DateTime::<Utc>::from_value(&pg_ts).unwrap();
+    assert_eq!(utc.format("%Y-%m-%d").to_string(), "2026-12-26");
+
+    let pg_ts4 = Value::TimestampTz("2026-12-26 20:00:05+0530".to_string());
+    let utc4 = DateTime::<Utc>::from_value(&pg_ts4).unwrap();
+    assert_eq!(utc4.format("%H:%M:%S").to_string(), "14:30:05");
+
+    // MySQL offset-less DATETIME decoded as DateTime<Utc>
+    let my_dt = Value::DateTime("2026-12-26 14:30:05".to_string());
+    let utc_my = DateTime::<Utc>::from_value(&my_dt).unwrap();
+    assert_eq!(utc_my.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-26 14:30:05");
+}
+
+#[cfg(feature = "json")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JsonMeta {
+    role: String,
+    level: i32,
+}
+
+#[cfg(feature = "json")]
+#[derive(Debug, PartialEq, Eq, db::FromRow)]
+struct JsonProfile {
+    id: i64,
+    #[db(json)]
+    meta: JsonMeta,
+    #[db(json)]
+    opt_meta: Option<JsonMeta>,
+    #[db(json, default)]
+    extra: JsonMeta,
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn test_json_value_and_derive() {
+    use db::{FromValue, IntoValue, Json};
+
+    let m = JsonMeta {
+        role: "admin".to_string(),
+        level: 3,
+    };
+    let val = Json(m.clone()).into_value().unwrap();
+    let decoded: Json<JsonMeta> = Json::from_value(&val).unwrap();
+    assert_eq!(decoded.0, m);
+
+    let cols = Arc::new(
+        vec![
+            Column {
+                name: "id".to_string(),
+                type_name: "INT8".to_string(),
+                ordinal: 0,
+            },
+            Column {
+                name: "meta".to_string(),
+                type_name: "JSONB".to_string(),
+                ordinal: 1,
+            },
+            Column {
+                name: "opt_meta".to_string(),
+                type_name: "JSONB".to_string(),
+                ordinal: 2,
+            },
+        ],
+    );
+    let row = Row::new(cols, vec![Value::I64(1), val, Value::Null]);
+    let p = JsonProfile::from_row(&row).unwrap();
+    assert_eq!(p.id, 1);
+    assert_eq!(p.meta, m);
+    assert_eq!(p.opt_meta, None);
+    assert_eq!(p.extra, JsonMeta::default());
+}
+
+// ============================================================================
+// In-process Async Mock PostgreSQL Wire Protocol v3 Server & E2E Tests
+// ============================================================================
+
+#[cfg(feature = "postgres")]
+mod pg_mock {
+    use std::{
+        collections::HashMap,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task,
+    };
+
+    use base64::prelude::*;
+    use crypto::{
+        Digest,
+        hmac::{Hmac, Mac},
+        md5::Md5,
+        sha2::Sha256,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum AuthMode {
+        ScramSha256,
+        Md5,
+    }
+
+    pub(super) struct MockPgState {
+        pub(super) parse_count: AtomicUsize,
+        pub(super) bind_count: AtomicUsize,
+        pub(super) close_count: AtomicUsize,
+        pub(super) executed_sqls: Mutex<Vec<(String, Vec<Option<String>>)>>,
+        pub(super) migrations: Mutex<Vec<i64>>,
+    }
+
+    impl MockPgState {
+        fn new() -> Arc<MockPgState> {
+            Arc::new(MockPgState {
+                parse_count: AtomicUsize::new(0),
+                bind_count: AtomicUsize::new(0),
+                close_count: AtomicUsize::new(0),
+                executed_sqls: Mutex::new(Vec::new()),
+                migrations: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    pub(super) async fn start_mock_pg(
+        auth_mode: AuthMode,
+        password: &'static str,
+    ) -> (SocketAddr, Arc<MockPgState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = MockPgState::new();
+        let state_bg = state.clone();
+        task::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state_bg.clone();
+                task::spawn(async move {
+                    let _ = handle_pg_conn(stream, auth_mode, password, st).await;
+                });
+            }
+        });
+        (addr, state)
+    }
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn ready_for_query(status: u8) -> Vec<u8> {
+        frame(b'Z', &[status])
+    }
+
+    fn command_complete(tag: &str) -> Vec<u8> {
+        let mut b = tag.as_bytes().to_vec();
+        b.push(0);
+        frame(b'C', b.as_slice())
+    }
+
+    fn row_description(cols: &[(&str, u32)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+        for &(name, oid) in cols.iter() {
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&0u32.to_be_bytes()); // table oid
+            b.extend_from_slice(&0i16.to_be_bytes()); // attr num
+            b.extend_from_slice(&oid.to_be_bytes()); // type oid
+            b.extend_from_slice(&(-1i16).to_be_bytes()); // size
+            b.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+            b.extend_from_slice(&0i16.to_be_bytes()); // text format
+        }
+        frame(b'T', b.as_slice())
+    }
+
+    fn data_row(vals: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+        for v in vals.iter() {
+            match v {
+                None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    b.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    b.extend_from_slice(bytes);
+                }
+            }
+        }
+        frame(b'D', b.as_slice())
+    }
+
+    fn error_response(code: &str, msg: &str, constraint: Option<&str>) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(b'S');
+        b.extend_from_slice(b"ERROR\0");
+        b.push(b'C');
+        b.extend_from_slice(code.as_bytes());
+        b.push(0);
+        b.push(b'M');
+        b.extend_from_slice(msg.as_bytes());
+        b.push(0);
+        if let Some(c) = constraint {
+            b.push(b'n');
+            b.extend_from_slice(c.as_bytes());
+            b.push(0);
+        }
+        b.push(0);
+        frame(b'E', b.as_slice())
+    }
+
+    fn hmac256(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut m = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        m.update(data);
+        m.finalize()
+    }
+
+    fn pbkdf2(pw: &[u8], salt: &[u8], iters: u32) -> Vec<u8> {
+        let mut sb = salt.to_vec();
+        sb.extend_from_slice(&1u32.to_be_bytes());
+        let mut u = hmac256(pw, sb.as_slice());
+        let mut out = u.clone();
+        for _ in 1..iters {
+            u = hmac256(pw, u.as_slice());
+            for j in 0..out.len() {
+                out[j] ^= u[j];
+            }
+        }
+        out
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes.iter() {
+            out.push(HEX[(*b >> 4) as usize] as char);
+            out.push(HEX[(*b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    async fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), ()> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let Ok(n) = s.read(&mut buf[pos..]).await else {
+                return Err(());
+            };
+            if n == 0 {
+                return Err(());
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+
+    async fn read_fe_msg(s: &mut TcpStream) -> Result<(u8, Vec<u8>), ()> {
+        let mut hdr = [0u8; 5];
+        read_exact(s, &mut hdr).await?;
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            read_exact(s, body.as_mut_slice()).await?;
+        }
+        Ok((tag, body))
+    }
+
+    async fn handle_pg_conn(
+        mut s: TcpStream,
+        auth_mode: AuthMode,
+        password: &str,
+        state: Arc<MockPgState>,
+    ) -> Result<(), ()> {
+        // Read startup (or SSLRequest followed by startup)
+        let mut user = "postgres".to_string();
+        loop {
+            let mut len_buf = [0u8; 4];
+            read_exact(&mut s, &mut len_buf).await?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len - 4];
+            read_exact(&mut s, body.as_mut_slice()).await?;
+            let proto = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            if proto == 80877103 {
+                // SSLRequest -> decline with 'N'
+                let _ = s.write_all(b"N").await;
+                let _ = s.flush().await;
+                continue;
+            }
+            // Parse user param
+            let mut pos = 4usize;
+            while pos < body.len() && body[pos] != 0 {
+                let k_start = pos;
+                while pos < body.len() && body[pos] != 0 {
+                    pos += 1;
+                }
+                let k = String::from_utf8_lossy(&body[k_start..pos]).into_owned();
+                pos += 1;
+                let v_start = pos;
+                while pos < body.len() && body[pos] != 0 {
+                    pos += 1;
+                }
+                let v = String::from_utf8_lossy(&body[v_start..pos]).into_owned();
+                pos += 1;
+                if k == "user" {
+                    user = v;
+                }
+            }
+            break;
+        }
+
+        // Authenticate
+        match auth_mode {
+            AuthMode::Md5 => {
+                let salt = [0x11u8, 0x22, 0x33, 0x44];
+                let mut auth_body = 5i32.to_be_bytes().to_vec();
+                auth_body.extend_from_slice(&salt);
+                let _ = s
+                    .write_all(frame(b'R', auth_body.as_slice()).as_slice())
+                    .await;
+                let _ = s.flush().await;
+
+                let (tag, pw_body) = read_fe_msg(&mut s).await?;
+                if tag != b'p' {
+                    return Err(());
+                }
+                let end = pw_body
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or_else(|| pw_body.len());
+                let got = String::from_utf8_lossy(&pw_body[..end]).into_owned();
+
+                let mut h1 = Md5::new();
+                h1.update(password.as_bytes());
+                h1.update(user.as_bytes());
+                let inner = hex_lower(h1.finalize().as_slice());
+                let mut h2 = Md5::new();
+                h2.update(inner.as_bytes());
+                h2.update(&salt);
+                let expected = format!("md5{}", hex_lower(h2.finalize().as_slice()));
+                if got != expected {
+                    let _ = s
+                        .write_all(error_response("28P01", "MD5 auth failed", None).as_slice())
+                        .await;
+                    let _ = s.flush().await;
+                    return Err(());
+                }
+            }
+            AuthMode::ScramSha256 => {
+                // AuthenticationSASL (10) offering SCRAM-SHA-256
+                let mut auth_body = 10i32.to_be_bytes().to_vec();
+                auth_body.extend_from_slice(b"SCRAM-SHA-256\0\0");
+                let _ = s
+                    .write_all(frame(b'R', auth_body.as_slice()).as_slice())
+                    .await;
+                let _ = s.flush().await;
+
+                let (tag, init_body) = read_fe_msg(&mut s).await?;
+                if tag != b'p' {
+                    return Err(());
+                }
+                // mech\0 + i32 len + client-first-message
+                let nul = init_body.iter().position(|&b| b == 0).unwrap();
+                let data_start = nul + 5;
+                let client_first = String::from_utf8_lossy(&init_body[data_start..]).into_owned();
+                let client_first_bare = client_first.strip_prefix("n,,").unwrap_or("");
+                let client_nonce = client_first_bare
+                    .split(',')
+                    .find_map(|p| p.strip_prefix("r="))
+                    .unwrap_or("");
+
+                let salt = b"mocksalt01234567";
+                let full_nonce = format!("{}servernonce99", client_nonce);
+                let server_first = format!(
+                    "r={},s={},i=16",
+                    full_nonce,
+                    BASE64_STANDARD.encode(salt)
+                );
+                let mut cont_body = 11i32.to_be_bytes().to_vec();
+                cont_body.extend_from_slice(server_first.as_bytes());
+                let _ = s
+                    .write_all(frame(b'R', cont_body.as_slice()).as_slice())
+                    .await;
+                let _ = s.flush().await;
+
+                let (tag2, final_body) = read_fe_msg(&mut s).await?;
+                if tag2 != b'p' {
+                    return Err(());
+                }
+                let client_final = String::from_utf8_lossy(final_body.as_slice()).into_owned();
+                let p_b64 = client_final
+                    .split(',')
+                    .find_map(|p| p.strip_prefix("p="))
+                    .unwrap_or("");
+                let client_proof = BASE64_STANDARD.decode(p_b64).map_err(|_| ())?;
+
+                let salted = pbkdf2(password.as_bytes(), salt, 16);
+                let client_key = hmac256(salted.as_slice(), b"Client Key");
+                let stored_key = Sha256::digest(client_key.as_slice());
+                let auth_msg = format!(
+                    "{},{},c=biws,r={}",
+                    client_first_bare, server_first, full_nonce
+                );
+                let client_sig = hmac256(stored_key.as_slice(), auth_msg.as_bytes());
+                let mut expected_proof = Vec::with_capacity(client_key.len());
+                for i in 0..client_key.len() {
+                    expected_proof.push(client_key[i] ^ client_sig[i]);
+                }
+                if client_proof != expected_proof {
+                    let _ = s
+                        .write_all(error_response("28P01", "SCRAM auth failed", None).as_slice())
+                        .await;
+                    let _ = s.flush().await;
+                    return Err(());
+                }
+
+                let server_key = hmac256(salted.as_slice(), b"Server Key");
+                let server_sig = hmac256(server_key.as_slice(), auth_msg.as_bytes());
+                let server_final = format!("v={}", BASE64_STANDARD.encode(server_sig.as_slice()));
+                let mut sf_body = 12i32.to_be_bytes().to_vec();
+                sf_body.extend_from_slice(server_final.as_bytes());
+                let _ = s
+                    .write_all(frame(b'R', sf_body.as_slice()).as_slice())
+                    .await;
+            }
+        }
+
+        // AuthenticationOk + BackendKeyData + ReadyForQuery('I')
+        let _ = s
+            .write_all(frame(b'R', &0i32.to_be_bytes()).as_slice())
+            .await;
+        let mut key_body = Vec::new();
+        key_body.extend_from_slice(&1234i32.to_be_bytes());
+        key_body.extend_from_slice(&5678i32.to_be_bytes());
+        let _ = s
+            .write_all(frame(b'K', key_body.as_slice()).as_slice())
+            .await;
+        let _ = s.write_all(ready_for_query(b'I').as_slice()).await;
+        let _ = s.flush().await;
+
+        let mut tx_status: u8 = b'I';
+        let mut stmts: HashMap<String, String> = HashMap::new();
+        let mut active_stmt = String::new();
+        let mut active_params: Vec<Option<String>> = Vec::new();
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut had_error = false;
+
+        loop {
+            let Ok((tag, body)) = read_fe_msg(&mut s).await else {
+                break;
+            };
+            match tag {
+                b'X' => break,
+                b'Q' => {
+                    let end = body
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or_else(|| body.len());
+                    let sql = String::from_utf8_lossy(&body[..end]).into_owned();
+                    let trimmed = sql.trim();
+                    if trimmed.is_empty() {
+                        out_buf.extend_from_slice(frame(b'I', &[]).as_slice());
+                    } else if trimmed == "BEGIN" {
+                        tx_status = b'T';
+                        out_buf.extend_from_slice(command_complete("BEGIN").as_slice());
+                    } else if trimmed == "COMMIT" {
+                        tx_status = b'I';
+                        out_buf.extend_from_slice(command_complete("COMMIT").as_slice());
+                    } else if trimmed == "ROLLBACK" {
+                        tx_status = b'I';
+                        out_buf.extend_from_slice(command_complete("ROLLBACK").as_slice());
+                    } else if trimmed.starts_with("SELECT version FROM _fero_migrations") {
+                        out_buf.extend_from_slice(row_description(&[("version", 20)]).as_slice());
+                        let versions = state.migrations.lock().unwrap().clone();
+                        for v in versions.iter() {
+                            let vs = v.to_string();
+                            out_buf.extend_from_slice(data_row(&[Some(vs.as_bytes())]).as_slice());
+                        }
+                        out_buf.extend_from_slice(
+                            command_complete(format!("SELECT {}", versions.len()).as_str())
+                                .as_slice(),
+                        );
+                    } else {
+                        state
+                            .executed_sqls
+                            .lock()
+                            .unwrap()
+                            .push((sql.clone(), Vec::new()));
+                        out_buf.extend_from_slice(command_complete("OK").as_slice());
+                    }
+                    out_buf.extend_from_slice(ready_for_query(tx_status).as_slice());
+                    let _ = s.write_all(out_buf.as_slice()).await;
+                    let _ = s.flush().await;
+                    out_buf.clear();
+                }
+                b'P' => {
+                    state.parse_count.fetch_add(1, Ordering::SeqCst);
+                    let n1 = body.iter().position(|&b| b == 0).unwrap();
+                    let name = String::from_utf8_lossy(&body[..n1]).into_owned();
+                    let rest = &body[n1 + 1..];
+                    let n2 = rest.iter().position(|&b| b == 0).unwrap();
+                    let sql = String::from_utf8_lossy(&rest[..n2]).into_owned();
+                    stmts.insert(name, sql);
+                    out_buf.extend_from_slice(frame(b'1', &[]).as_slice());
+                }
+                b'D' => {
+                    let kind = body[0];
+                    let end = body[1..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or_else(|| body.len() - 1);
+                    let name = String::from_utf8_lossy(&body[1..1 + end]).into_owned();
+                    let sql = stmts.get(name.as_str()).cloned().unwrap_or_default();
+                    let _ = kind;
+                    if sql.starts_with("SELECT") {
+                        out_buf.extend_from_slice(
+                            row_description(&[
+                                ("id", 20),
+                                ("name", 25),
+                                ("active", 16),
+                                ("raw", 17),
+                            ])
+                            .as_slice(),
+                        );
+                    } else {
+                        out_buf.extend_from_slice(frame(b'n', &[]).as_slice());
+                    }
+                }
+                b'B' => {
+                    state.bind_count.fetch_add(1, Ordering::SeqCst);
+                    let p1 = body.iter().position(|&b| b == 0).unwrap();
+                    let rest = &body[p1 + 1..];
+                    let p2 = rest.iter().position(|&b| b == 0).unwrap();
+                    let stmt_name = String::from_utf8_lossy(&rest[..p2]).into_owned();
+                    active_stmt = stmts.get(stmt_name.as_str()).cloned().unwrap_or_default();
+
+                    let mut pos = p2 + 1;
+                    let fmt_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
+                    pos += 2 + fmt_cnt * 2;
+                    let param_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
+                    pos += 2;
+                    active_params.clear();
+                    for _ in 0..param_cnt {
+                        let plen = i32::from_be_bytes([
+                            rest[pos],
+                            rest[pos + 1],
+                            rest[pos + 2],
+                            rest[pos + 3],
+                        ]);
+                        pos += 4;
+                        if plen < 0 {
+                            active_params.push(None);
+                        } else {
+                            let ul = plen as usize;
+                            active_params.push(Some(
+                                String::from_utf8_lossy(&rest[pos..pos + ul]).into_owned(),
+                            ));
+                            pos += ul;
+                        }
+                    }
+                    out_buf.extend_from_slice(frame(b'2', &[]).as_slice());
+                }
+                b'E' => {
+                    state
+                        .executed_sqls
+                        .lock()
+                        .unwrap()
+                        .push((active_stmt.clone(), active_params.clone()));
+                    if active_stmt.contains("dup_fail") {
+                        had_error = true;
+                        out_buf.extend_from_slice(
+                            error_response(
+                                "23505",
+                                "duplicate key value violates unique constraint",
+                                Some("users_email_key"),
+                            )
+                            .as_slice(),
+                        );
+                    } else if active_stmt.starts_with("INSERT INTO _fero_migrations") {
+                        if let Some(Some(vs)) = active_params.first() {
+                            if let Ok(v) = vs.parse::<i64>() {
+                                state.migrations.lock().unwrap().push(v);
+                            }
+                        }
+                        out_buf.extend_from_slice(command_complete("INSERT 0 1").as_slice());
+                    } else if active_stmt.contains("bad_decode") {
+                        // Emit invalid INT8 payload followed by a second valid row to
+                        // verify the driver drains the stream cleanly without desync.
+                        out_buf.extend_from_slice(
+                            data_row(&[
+                                Some(b"not_an_int"),
+                                Some(b"x"),
+                                Some(b"t"),
+                                Some(b"\\x00"),
+                            ])
+                            .as_slice(),
+                        );
+                        out_buf.extend_from_slice(
+                            data_row(&[Some(b"2"), Some(b"y"), Some(b"f"), Some(b"\\x01")])
+                                .as_slice(),
+                        );
+                        out_buf.extend_from_slice(command_complete("SELECT 2").as_slice());
+                    } else if active_stmt.starts_with("SELECT") {
+                        let name_val = active_params
+                            .first()
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or("alice");
+                        out_buf.extend_from_slice(
+                            data_row(&[
+                                Some(b"42"),
+                                Some(name_val.as_bytes()),
+                                Some(b"t"),
+                                Some(b"\\xdeadbeef"),
+                            ])
+                            .as_slice(),
+                        );
+                        out_buf.extend_from_slice(command_complete("SELECT 1").as_slice());
+                    } else {
+                        out_buf.extend_from_slice(command_complete("INSERT 0 1").as_slice());
+                    }
+                }
+                b'C' => {
+                    state.close_count.fetch_add(1, Ordering::SeqCst);
+                    out_buf.extend_from_slice(frame(b'3', &[]).as_slice());
+                }
+                b'S' => {
+                    let _ = had_error;
+                    had_error = false;
+                    out_buf.extend_from_slice(ready_for_query(tx_status).as_slice());
+                    let _ = s.write_all(out_buf.as_slice()).await;
+                    let _ = s.flush().await;
+                    out_buf.clear();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[derive(Debug, PartialEq, db::FromRow)]
+struct PgItem {
+    id: i64,
+    name: String,
+    active: bool,
+    raw: Vec<u8>,
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_scram_pool_query_cache_and_errors() {
+    use db::{PgPool, PoolOptions};
+
+    let (addr, state) = pg_mock::start_mock_pg(pg_mock::AuthMode::ScramSha256, "pgsecret").await;
+    // sslmode=prefer exercises SSLRequest -> 'N' -> plaintext fallback
+    let url = format!(
+        "postgres://alice:pgsecret@{}:{}/appdb?sslmode=prefer",
+        addr.ip(),
+        addr.port()
+    );
+    let pool = PgPool::connect_url_with(
+        url.as_str(),
+        PoolOptions::new()
+            .max_connections(2)
+            .test_before_acquire(true),
+    )
+    .await
+    .unwrap();
+
+    // First query: triggers Parse + Bind
+    let item1: PgItem = db::query_as("SELECT id, name, active, raw FROM items WHERE name = $1")
+        .bind("bob")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        item1,
+        PgItem {
+            id: 42,
+            name: "bob".to_string(),
+            active: true,
+            raw: vec![0xde, 0xad, 0xbe, 0xef],
+        }
+    );
+
+    // Second identical query on same pooled connection: prepared statement cache HIT!
+    let item2: PgItem = db::query_as("SELECT id, name, active, raw FROM items WHERE name = $1")
+        .bind("carol")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(item2.name, "carol");
+    assert_eq!(
+        state
+            .parse_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        state
+            .bind_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    // Unique violation returns structured DatabaseError and keeps connection reusable
+    let err = db::query("INSERT INTO dup_fail (email) VALUES ($1)")
+        .bind("dup@example.com")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Database);
+    let db_err = err.database_error().unwrap();
+    assert!(db_err.is_unique_violation());
+    assert_eq!(db_err.constraint.as_deref(), Some("users_email_key"));
+
+    // Pool connection is still healthy after SQL error
+    let ok_res = db::query("INSERT INTO items (name) VALUES ($1)")
+        .bind("ok")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ok_res.rows_affected(), 1);
+
+    // QueryBuilder directly against &PgPool
+    let mut qb = QueryBuilder::new("SELECT id, name, active, raw FROM items WHERE name = ");
+    qb.push_bind("dave");
+    let item3: PgItem = qb.fetch_one_as(&pool).await.unwrap();
+    assert_eq!(item3.name, "dave");
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_md5_tx_drop_migrator_and_pool_limits() {
+    use std::time::Duration;
+
+    use db::{Migration, Migrator, PgPool, PoolOptions};
+
+    let (addr, _state) = pg_mock::start_mock_pg(pg_mock::AuthMode::Md5, "md5pw").await;
+    let url = format!(
+        "postgres://admin:md5pw@{}:{}/mydb?sslmode=disable",
+        addr.ip(),
+        addr.port()
+    );
+    let pool = PgPool::connect_url_with(
+        url.as_str(),
+        PoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(80))
+            .test_before_acquire(true),
+    )
+    .await
+    .unwrap();
+
+    // Commit transaction
+    let mut tx = pool.begin().await.unwrap();
+    let res = db::query("INSERT INTO logs (msg) VALUES ($1)")
+        .bind("hello")
+        .execute(&mut tx)
+        .await
+        .unwrap();
+    assert_eq!(res.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    assert_eq!(pool.stats().idle, 1);
+
+    // Drop uncommitted transaction -> connection must be discarded (idle == 0, size == 0)
+    {
+        let _uncommitted = pool.begin().await.unwrap();
+    }
+    assert_eq!(pool.stats().size, 0);
+    assert_eq!(pool.stats().idle, 0);
+
+    // Migrator runs pending migrations once, then is idempotent
+    let migrator = Migrator::new(
+        vec![
+        Migration::new(2, "add_index", "CREATE INDEX idx_u ON users(id)"),
+        Migration::new(1, "init", "CREATE TABLE users (id BIGINT)"),
+    ],
+    );
+    let applied1 = migrator.run(&pool).await.unwrap();
+    assert_eq!(applied1, vec![1, 2]);
+    let applied2 = migrator.run(&pool).await.unwrap();
+    assert!(applied2.is_empty());
+
+    // Pool timeout when max_connections == 1 is held
+    let _held = pool.acquire().await.unwrap();
+    let timeout_err = pool.acquire().await.err().unwrap();
+    assert_eq!(timeout_err.kind(), ErrorKind::PoolTimeout);
+    drop(_held);
+
+    // Pool close wakes/rejects further acquires
+    pool.close();
+    assert!(pool.stats().is_closed);
+    let closed_err = pool.acquire().await.err().unwrap();
+    assert_eq!(closed_err.kind(), ErrorKind::PoolClosed);
+}
+
+// ============================================================================
+// In-process Async Mock MySQL 8 Wire Protocol Server & E2E Tests
+// ============================================================================
+
+#[cfg(feature = "mysql")]
+mod mysql_mock {
+    use std::{
+        collections::HashMap,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task,
+    };
+
+    use crypto::{Digest, sha1::Sha1, sha2::Sha256};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum MySqlAuthMode {
+        NativePassword,
+        CachingSha2Fast,
+    }
+
+    pub(super) struct MockMySqlState {
+        pub(super) prepare_count: AtomicUsize,
+        pub(super) execute_count: AtomicUsize,
+        pub(super) executed_sqls: Mutex<Vec<String>>,
+        pub(super) migrations: Mutex<Vec<i64>>,
+    }
+
+    impl MockMySqlState {
+        fn new() -> Arc<MockMySqlState> {
+            Arc::new(MockMySqlState {
+                prepare_count: AtomicUsize::new(0),
+                execute_count: AtomicUsize::new(0),
+                executed_sqls: Mutex::new(Vec::new()),
+                migrations: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    pub(super) async fn start_mock_mysql(
+        mode: MySqlAuthMode,
+        password: &'static str,
+    ) -> (SocketAddr, Arc<MockMySqlState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = MockMySqlState::new();
+        let state_bg = state.clone();
+        task::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state_bg.clone();
+                task::spawn(async move {
+                    let _ = handle_mysql_conn(stream, mode, password, st).await;
+                });
+            }
+        });
+        (addr, state)
+    }
+
+    async fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), ()> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let Ok(n) = s.read(&mut buf[pos..]).await else {
+                return Err(());
+            };
+            if n == 0 {
+                return Err(());
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+
+    async fn read_pkt(s: &mut TcpStream) -> Result<(u8, Vec<u8>), ()> {
+        let mut hdr = [0u8; 4];
+        read_exact(s, &mut hdr).await?;
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        let seq = hdr[3];
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            read_exact(s, body.as_mut_slice()).await?;
+        }
+        Ok((seq, body))
+    }
+
+    async fn write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) -> Result<(), ()> {
+        let len = payload.len();
+        let hdr = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            seq,
+        ];
+        s.write_all(&hdr).await.map_err(|_| ())?;
+        if !payload.is_empty() {
+            s.write_all(payload).await.map_err(|_| ())?;
+        }
+        s.flush().await.map_err(|_| ())
+    }
+
+    fn write_lenenc(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+
+    fn ok_packet(affected: u8, last_id: u8, status: u16) -> Vec<u8> {
+        let mut p = vec![0x00, affected, last_id];
+        p.extend_from_slice(&status.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p
+    }
+
+    fn err_packet(code: u16, state: &str, msg: &str) -> Vec<u8> {
+        let mut p = vec![0xff];
+        p.extend_from_slice(&code.to_le_bytes());
+        p.push(b'#');
+        p.extend_from_slice(state.as_bytes());
+        p.extend_from_slice(msg.as_bytes());
+        p
+    }
+
+    fn col_def(name: &str, col_type: u8, flags: u16) -> Vec<u8> {
+        let mut p = Vec::new();
+        write_lenenc(&mut p, b"def");
+        write_lenenc(&mut p, b"testdb");
+        write_lenenc(&mut p, b"items");
+        write_lenenc(&mut p, b"items");
+        write_lenenc(&mut p, name.as_bytes());
+        write_lenenc(&mut p, name.as_bytes());
+        p.push(0x0c); // fixed fields len
+        p.extend_from_slice(&45u16.to_le_bytes()); // utf8mb4
+        p.extend_from_slice(&255u32.to_le_bytes()); // column length
+        p.push(col_type);
+        p.extend_from_slice(&flags.to_le_bytes());
+        p.push(0); // decimals
+        p.extend_from_slice(&[0, 0]);
+        p
+    }
+
+    fn eof_ok_packet(status: u16) -> Vec<u8> {
+        // CLIENT_DEPRECATE_EOF 0xfe OK_Packet with info string making len >= 9
+        let mut p = vec![0xfe, 0, 0];
+        p.extend_from_slice(&status.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(b"Records: 1");
+        p
+    }
+
+    fn expected_native(pw: &str, scramble: &[u8]) -> Vec<u8> {
+        let s1 = Sha1::digest(pw.as_bytes());
+        let s2 = Sha1::digest(s1.as_slice());
+        let mut h = Sha1::new();
+        h.update(scramble);
+        h.update(s2.as_slice());
+        let s3 = h.finalize();
+        let mut out = Vec::with_capacity(s1.len());
+        for i in 0..s1.len() {
+            out.push(s1[i] ^ s3[i]);
+        }
+        out
+    }
+
+    fn expected_caching_sha2(pw: &str, scramble: &[u8]) -> Vec<u8> {
+        let s1 = Sha256::digest(pw.as_bytes());
+        let s2 = Sha256::digest(s1.as_slice());
+        let mut h = Sha256::new();
+        h.update(s2.as_slice());
+        h.update(scramble);
+        let s3 = h.finalize();
+        let mut out = Vec::with_capacity(s1.len());
+        for i in 0..s1.len() {
+            out.push(s1[i] ^ s3[i]);
+        }
+        out
+    }
+
+    async fn handle_mysql_conn(
+        mut s: TcpStream,
+        mode: MySqlAuthMode,
+        password: &str,
+        state: Arc<MockMySqlState>,
+    ) -> Result<(), ()> {
+        let scramble = b"abcdefgh123456789012";
+        let plugin = match mode {
+            MySqlAuthMode::NativePassword => "mysql_native_password",
+            MySqlAuthMode::CachingSha2Fast => "caching_sha2_password",
+        };
+        // Build HandshakeV10 (capabilities without CLIENT_SSL so prefer stays plain)
+        let caps: u32 = 0x0100_0000 // CLIENT_DEPRECATE_EOF
+            | 0x0008_0000 // CLIENT_PLUGIN_AUTH
+            | 0x0000_8000 // CLIENT_SECURE_CONNECTION
+            | 0x0000_2000 // CLIENT_TRANSACTIONS
+            | 0x0000_0200 // CLIENT_PROTOCOL_41
+            | 0x0000_0008 // CLIENT_CONNECT_WITH_DB
+            | 0x0000_0001; // CLIENT_LONG_PASSWORD
+
+        let mut hs = Vec::new();
+        hs.push(10); // protocol v10
+        hs.extend_from_slice(b"8.0.36-mock\0");
+        hs.extend_from_slice(&77u32.to_le_bytes()); // conn id
+        hs.extend_from_slice(&scramble[..8]);
+        hs.push(0); // filler
+        hs.extend_from_slice(&(caps as u16).to_le_bytes());
+        hs.push(45); // charset
+        hs.extend_from_slice(&0x0002u16.to_le_bytes()); // status
+        hs.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        hs.push(21); // auth_plugin_data_len
+        hs.extend_from_slice(&[0u8; 10]); // reserved
+        hs.extend_from_slice(&scramble[8..20]);
+        hs.push(0); // NUL terminator for part 2
+        hs.extend_from_slice(plugin.as_bytes());
+        hs.push(0);
+        write_pkt(&mut s, 0, hs.as_slice()).await?;
+
+        // Read HandshakeResponse41
+        let (seq, resp) = read_pkt(&mut s).await?;
+        let mut pos = 32usize;
+        while pos < resp.len() && resp[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1; // skip username NUL
+        let auth_len = resp[pos] as usize;
+        pos += 1;
+        let auth_got = &resp[pos..pos + auth_len];
+
+        let expected = match mode {
+            MySqlAuthMode::NativePassword => expected_native(password, scramble),
+            MySqlAuthMode::CachingSha2Fast => expected_caching_sha2(password, scramble),
+        };
+        if auth_got != expected.as_slice() {
+            write_pkt(
+                &mut s,
+                seq.wrapping_add(1),
+                err_packet(1045, "28000", "Access denied").as_slice(),
+            )
+            .await?;
+            return Err(());
+        }
+
+        let mut next_seq = seq.wrapping_add(1);
+        if mode == MySqlAuthMode::CachingSha2Fast {
+            write_pkt(&mut s, next_seq, &[0x01, 0x03]).await?;
+            next_seq = next_seq.wrapping_add(1);
+        }
+        write_pkt(&mut s, next_seq, ok_packet(0, 0, 0x0002).as_slice()).await?;
+
+        let mut in_tx = false;
+        let mut next_stmt_id: u32 = 1;
+        let mut stmts: HashMap<u32, String> = HashMap::new();
+
+        loop {
+            let Ok((cseq, pkt)) = read_pkt(&mut s).await else {
+                break;
+            };
+            if pkt.is_empty() {
+                break;
+            }
+            let cmd = pkt[0];
+            let status: u16 = if in_tx { 0x0001 } else { 0x0002 };
+            match cmd {
+                0x01 => break, // COM_QUIT
+                0x0e => {
+                    // COM_PING
+                    write_pkt(
+                        &mut s,
+                        cseq.wrapping_add(1),
+                        ok_packet(0, 0, status).as_slice(),
+                    )
+                    .await?;
+                }
+                0x03 => {
+                    // COM_QUERY
+                    let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
+                    let trimmed = sql.trim();
+                    if trimmed == "BEGIN" {
+                        in_tx = true;
+                        write_pkt(
+                            &mut s,
+                            cseq.wrapping_add(1),
+                            ok_packet(0, 0, 0x0001).as_slice(),
+                        )
+                        .await?;
+                    } else if trimmed == "COMMIT" || trimmed == "ROLLBACK" {
+                        in_tx = false;
+                        write_pkt(
+                            &mut s,
+                            cseq.wrapping_add(1),
+                            ok_packet(0, 0, 0x0002).as_slice(),
+                        )
+                        .await?;
+                    } else if trimmed.starts_with("SELECT version FROM _fero_migrations") {
+                        let mut sq = cseq.wrapping_add(1);
+                        write_pkt(&mut s, sq, &[1]).await?;
+                        sq = sq.wrapping_add(1);
+                        write_pkt(&mut s, sq, col_def("version", 0x08, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                        let versions = state.migrations.lock().unwrap().clone();
+                        for v in versions.iter() {
+                            let mut row = Vec::new();
+                            let vs = v.to_string();
+                            write_lenenc(&mut row, vs.as_bytes());
+                            write_pkt(&mut s, sq, row.as_slice()).await?;
+                            sq = sq.wrapping_add(1);
+                        }
+                        write_pkt(&mut s, sq, eof_ok_packet(status).as_slice()).await?;
+                    } else {
+                        state.executed_sqls.lock().unwrap().push(sql);
+                        write_pkt(
+                            &mut s,
+                            cseq.wrapping_add(1),
+                            ok_packet(0, 0, status).as_slice(),
+                        )
+                        .await?;
+                    }
+                }
+                0x16 => {
+                    // COM_STMT_PREPARE
+                    state.prepare_count.fetch_add(1, Ordering::SeqCst);
+                    let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
+                    let num_params = sql.bytes().filter(|&b| b == b'?').count() as u16;
+                    let num_columns: u16 = if sql.starts_with("SELECT") { 3 } else { 0 };
+                    let id = next_stmt_id;
+                    next_stmt_id += 1;
+                    stmts.insert(id, sql);
+                    let mut ok = vec![0x00];
+                    ok.extend_from_slice(&id.to_le_bytes());
+                    ok.extend_from_slice(&num_columns.to_le_bytes());
+                    ok.extend_from_slice(&num_params.to_le_bytes());
+                    ok.push(0);
+                    ok.extend_from_slice(&0u16.to_le_bytes());
+                    let mut sq = cseq.wrapping_add(1);
+                    write_pkt(&mut s, sq, ok.as_slice()).await?;
+                    sq = sq.wrapping_add(1);
+                    for _ in 0..num_params {
+                        write_pkt(&mut s, sq, col_def("?", 0xfd, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                    }
+                    for _ in 0..num_columns {
+                        write_pkt(&mut s, sq, col_def("col", 0xfd, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                    }
+                }
+                0x17 => {
+                    // COM_STMT_EXECUTE
+                    state.execute_count.fetch_add(1, Ordering::SeqCst);
+                    let stmt_id = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+                    let sql = stmts.get(&stmt_id).cloned().unwrap_or_default();
+                    state.executed_sqls.lock().unwrap().push(sql.clone());
+
+                    let mut sq = cseq.wrapping_add(1);
+                    if sql.contains("dup_fail") {
+                        write_pkt(
+                            &mut s,
+                            sq,
+                            err_packet(1062, "23000", "Duplicate entry for key 'PRIMARY'")
+                                .as_slice(),
+                        )
+                        .await?;
+                    } else if sql.starts_with("INSERT INTO _fero_migrations") {
+                        // Extract first i64 param from binary packet:
+                        // [0]=0x17, [1..5]=stmt_id, [5]=flags, [6..10]=iter, [10]=null_bitmap (1
+                        // byte for 2 args), [11]=new_params(1), [12..16]=types (4 bytes),
+                        // [16..24]=i64
+                        if pkt.len() >= 24 {
+                            let ver = i64::from_le_bytes([
+                                pkt[16], pkt[17], pkt[18], pkt[19], pkt[20], pkt[21], pkt[22],
+                                pkt[23],
+                            ]);
+                            state.migrations.lock().unwrap().push(ver);
+                        }
+                        write_pkt(&mut s, sq, ok_packet(1, 0, status).as_slice()).await?;
+                    } else if sql.starts_with("SELECT") {
+                        write_pkt(&mut s, sq, &[3]).await?; // 3 columns
+                        sq = sq.wrapping_add(1);
+                        write_pkt(&mut s, sq, col_def("id", 0x08, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                        write_pkt(&mut s, sq, col_def("name", 0xfd, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                        write_pkt(&mut s, sq, col_def("active", 0x01, 0).as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+
+                        // Binary row: 0x00 + 1-byte NULL bitmap (0x00) + i64(100) +
+                        // lenenc("mysql_alice") + i8(1)
+                        let mut row = vec![0x00, 0x00];
+                        row.extend_from_slice(&100i64.to_le_bytes());
+                        write_lenenc(&mut row, b"mysql_alice");
+                        row.push(1u8);
+                        write_pkt(&mut s, sq, row.as_slice()).await?;
+                        sq = sq.wrapping_add(1);
+                        write_pkt(&mut s, sq, eof_ok_packet(status).as_slice()).await?;
+                    } else {
+                        // INSERT -> affected=1, last_insert_id=42
+                        write_pkt(&mut s, sq, ok_packet(1, 42, status).as_slice()).await?;
+                    }
+                }
+                0x19 => {} // COM_STMT_CLOSE (no response)
+                _ => {
+                    write_pkt(
+                        &mut s,
+                        cseq.wrapping_add(1),
+                        ok_packet(0, 0, status).as_slice(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "mysql")]
+#[derive(Debug, PartialEq, db::FromRow)]
+struct MySqlItem {
+    id: i64,
+    name: String,
+    active: bool,
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+async fn test_mysql_caching_sha2_native_prepared_cache_tx_and_migrator() {
+    use db::{Migration, Migrator, MySqlPool, PoolOptions};
+
+    // 1. caching_sha2_password fast auth + binary prepared statements + statement cache
+    let (addr, state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::CachingSha2Fast, "mysecret").await;
+    let url = format!(
+        "mysql://root:mysecret@{}:{}/testdb?ssl-mode=preferred",
+        addr.ip(),
+        addr.port()
+    );
+    let pool = MySqlPool::connect_url_with(
+        url.as_str(),
+        PoolOptions::new()
+            .max_connections(2)
+            .test_before_acquire(true),
+    )
+    .await
+    .unwrap();
+
+    let item1: MySqlItem = db::query_as("SELECT id, name, active FROM items WHERE id = ?")
+        .bind(100i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        item1,
+        MySqlItem {
+            id: 100,
+            name: "mysql_alice".to_string(),
+            active: true,
+        }
+    );
+
+    // Second identical query hits prepared statement cache!
+    let item2: MySqlItem = db::query_as("SELECT id, name, active FROM items WHERE id = ?")
+        .bind(100i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(item2, item1);
+    assert_eq!(
+        state
+            .prepare_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        state
+            .execute_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    // INSERT returns last_insert_id = 42
+    let ins = db::query("INSERT INTO items (name) VALUES (?)")
+        .bind("bob")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ins.rows_affected(), 1);
+    assert_eq!(ins.last_insert_id(), Some(42));
+
+    // Duplicate entry error 1062 -> is_unique_violation()
+    let err = db::query("INSERT INTO dup_fail (name) VALUES (?)")
+        .bind("dup")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Database);
+    assert!(err.database_error().unwrap().is_unique_violation());
+
+    // Transaction commit & explicit rollback
+    let mut tx = pool.begin().await.unwrap();
+    db::query("INSERT INTO items (name) VALUES (?)")
+        .bind("in_tx")
+        .execute(&mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let tx2 = pool.begin().await.unwrap();
+    tx2.rollback().await.unwrap();
+    assert_eq!(pool.stats().idle, 1);
+
+    // Migrator on MySQL
+    let migrator = Migrator::new(
+        vec![
+        Migration::new(1, "init", "CREATE TABLE t (id BIGINT)"),
+        Migration::new(2, "second", "ALTER TABLE t ADD COLUMN name VARCHAR(64)"),
+    ],
+    );
+    assert_eq!(migrator.run(&pool).await.unwrap(), vec![1, 2]);
+    assert!(migrator.run(&pool).await.unwrap().is_empty());
+
+    // 2. Also verify mysql_native_password auth
+    let (addr2, _) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::NativePassword, "nativepw").await;
+    let url2 = format!(
+        "mysql://user:nativepw@{}:{}/testdb?ssl-mode=disabled",
+        addr2.ip(),
+        addr2.port()
+    );
+    let pool2 = MySqlPool::connect(url2.as_str()).await.unwrap();
+    let count: i64 = db::query_scalar("SELECT id FROM items WHERE id = ?")
+        .bind(1i64)
+        .fetch_one(&pool2)
+        .await
+        .unwrap();
+    assert_eq!(count, 100);
+}
+
+// ============================================================================
+// Cross-DB AnyPool + AnyTransaction Auto-Rebind E2E Test
+// ============================================================================
+
+#[cfg(all(feature = "postgres", feature = "mysql"))]
+#[test]
+async fn test_any_pool_auto_rebind_across_postgres_and_mysql() {
+    use db::AnyPool;
+
+    let (pg_addr, pg_state) = pg_mock::start_mock_pg(pg_mock::AuthMode::ScramSha256, "anypg").await;
+    let (my_addr, my_state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::CachingSha2Fast, "anymy").await;
+
+    let pg_url = format!(
+        "postgres://u:anypg@{}:{}/db?sslmode=disable",
+        pg_addr.ip(),
+        pg_addr.port()
+    );
+    let my_url = format!(
+        "mysql://u:anymy@{}:{}/db?ssl-mode=disabled",
+        my_addr.ip(),
+        my_addr.port()
+    );
+
+    let pg_pool = AnyPool::connect(pg_url.as_str()).await.unwrap();
+    let my_pool = AnyPool::connect(my_url.as_str()).await.unwrap();
+    assert_eq!(pg_pool.dialect(), Dialect::Postgres);
+    assert_eq!(my_pool.dialect(), Dialect::MySql);
+
+    // Same `?` query runs on BOTH PostgreSQL (rewritten to $1) and MySQL (?)
+    let pg_id: i64 = db::query_scalar("SELECT id, name, active, raw FROM items WHERE name = ?")
+        .bind("shared_q")
+        .fetch_one(&pg_pool)
+        .await
+        .unwrap();
+    let my_id: i64 = db::query_scalar("SELECT id, name, active FROM items WHERE name = ?")
+        .bind("shared_q")
+        .fetch_one(&my_pool)
+        .await
+        .unwrap();
+    assert_eq!(pg_id, 42);
+    assert_eq!(my_id, 100);
+
+    // Verify PostgreSQL actually received `$1` on the wire!
+    {
+        let log = pg_state.executed_sqls.lock().unwrap();
+        assert!(log
+            .iter()
+            .any(|(sql, _)| sql == "SELECT id, name, active, raw FROM items WHERE name = $1"));
+    }
+
+    // Same `$1 ... $1` query runs on BOTH via AnyTransaction (MySQL expands to `? OR ?`!)
+    let mut pg_tx = pg_pool.begin().await.unwrap();
+    db::query("INSERT INTO audit (a, b) VALUES ($1, $1)")
+        .bind("dup_arg")
+        .execute(&mut pg_tx)
+        .await
+        .unwrap();
+    pg_tx.commit().await.unwrap();
+
+    let mut my_tx = my_pool.begin().await.unwrap();
+    db::query("INSERT INTO audit (a, b) VALUES ($1, $1)")
+        .bind("dup_arg")
+        .execute(&mut my_tx)
+        .await
+        .unwrap();
+    my_tx.commit().await.unwrap();
+
+    // Verify MySQL actually received `?, ?` on the wire!
+    {
+        let log = my_state.executed_sqls.lock().unwrap();
+        assert!(log
+            .iter()
+            .any(|sql| sql == "INSERT INTO audit (a, b) VALUES (?, ?)"));
+    }
+
+    // Unsupported scheme returns ErrorKind::UnsupportedDriver
+    let err = AnyPool::connect("sqlite://memory.db").await.err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::UnsupportedDriver);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_eviction_decode_recovery_standalone_and_pool_close_wakeup() {
+    use std::{
+        sync::atomic::Ordering,
+        task,
+        time::{Duration, Instant, sleep, timeout},
+    };
+
+    use db::{PgConnectOptions, PgConnection, PgPool, PgTlsMode, PoolOptions};
+
+    let (addr, state) = pg_mock::start_mock_pg(pg_mock::AuthMode::ScramSha256, "pgsecret").await;
+    let opts = PgConnectOptions::new()
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .username("alice")
+        .password("pgsecret")
+        .database("appdb")
+        .tls_mode(PgTlsMode::Disable)
+        .statement_cache_capacity(1);
+
+    // 1. Debug redacts password
+    let dbg = format!("{:?}", opts);
+    assert!(!dbg.contains("pgsecret"));
+    assert!(dbg.contains("***"));
+
+    // 2. Standalone PgConnection implements Executor & ping()
+    let mut standalone = PgConnection::connect_with(&opts).await.unwrap();
+    standalone.ping().await.unwrap();
+    let item: PgItem = db::query_as("SELECT id, name, active, raw FROM items WHERE name = $1")
+        .bind("solo")
+        .fetch_one(&mut standalone)
+        .await
+        .unwrap();
+    assert_eq!(item.name, "solo");
+
+    // 3. Statement cache eviction sends Close('S')
+    let _ = db::query("INSERT INTO other (x) VALUES ($1)")
+        .bind("evict_first")
+        .execute(&mut standalone)
+        .await
+        .unwrap();
+    assert_eq!(state.close_count.load(Ordering::SeqCst), 1);
+
+    // 4. ColumnDecode error drains remaining rows cleanly without desyncing the pool
+    let pool = PgPool::connect_with_options(
+        opts,
+        PoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .test_before_acquire(true),
+    )
+    .await
+    .unwrap();
+    let dec_err = db::query("SELECT id, name, active, raw FROM bad_decode WHERE name = $1")
+        .bind("bad")
+        .fetch_all(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(dec_err.kind(), ErrorKind::ColumnDecode);
+    // Very next query on the same 1-connection pool must succeed cleanly!
+    let ok_after: PgItem = db::query_as("SELECT id, name, active, raw FROM items WHERE name = $1")
+        .bind("recovered")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ok_after.name, "recovered");
+
+    // 5. Cancelled acquire() does not leak pool slots; Pool::close() wakes waiter immediately
+    let held = pool.acquire().await.unwrap();
+    let cancelled = timeout(Duration::from_millis(20), pool.acquire()).await;
+    assert!(cancelled.is_err());
+    assert_eq!(pool.stats().size, 1);
+
+    let pool_bg = pool.clone();
+    let waiter = task::spawn(async move { pool_bg.acquire().await });
+    sleep(Duration::from_millis(20)).await;
+    let started = Instant::now();
+    pool.close();
+    drop(held);
+    let waiter_res = waiter.await.unwrap();
+    assert_eq!(waiter_res.err().unwrap().kind(), ErrorKind::PoolClosed);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+async fn test_mysql_param_mismatch_multi_stmt_migrator_standalone_and_debug() {
+    use db::{
+        Migration, Migrator, MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlTlsMode,
+        PoolOptions,
+    };
+
+    let (addr, state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::CachingSha2Fast, "mysecret").await;
+    let opts = MySqlConnectOptions::new()
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .username("root")
+        .password("mysecret")
+        .database("testdb")
+        .tls_mode(MySqlTlsMode::Disable)
+        .statement_cache_capacity(1);
+
+    // 1. Debug redacts password
+    let dbg = format!("{:?}", opts);
+    assert!(!dbg.contains("mysecret"));
+    assert!(dbg.contains("***"));
+
+    // 2. Standalone MySqlConnection implements Executor & ping()
+    let mut standalone = MySqlConnection::connect_with(&opts).await.unwrap();
+    standalone.ping().await.unwrap();
+    let item: MySqlItem = db::query_as("SELECT id, name, active FROM items WHERE id = ?")
+        .bind(1i64)
+        .fetch_one(&mut standalone)
+        .await
+        .unwrap();
+    assert_eq!(item.id, 100);
+
+    // 3. Mismatched parameter count returns Configuration error (does not send bogus execute)
+    let mismatch = db::query("SELECT id FROM items WHERE id = ?")
+        .bind(1i64)
+        .bind(2i64)
+        .fetch_all(&mut standalone)
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.kind(), ErrorKind::Configuration);
+
+    // 4. Multi-statement Migrator splits `;`-separated SQL on MySQL
+    let pool = MySqlPool::connect_with_options(opts, PoolOptions::new().max_connections(1))
+        .await
+        .unwrap();
+    let migrator = Migrator::new(
+        vec![Migration::new(
+        1,
+        "multi",
+        "CREATE TABLE a (id INT); CREATE TABLE b (id INT);",
+    )],
+    );
+    assert_eq!(migrator.run(&pool).await.unwrap(), vec![1]);
+    let sqls = state.executed_sqls.lock().unwrap().clone();
+    assert!(sqls.iter().any(|s| s == "CREATE TABLE a (id INT)"));
+    assert!(sqls.iter().any(|s| s == "CREATE TABLE b (id INT)"));
+
+    // Invalid migration version (<= 0) is rejected
+    let bad_mig = Migrator::new(vec![Migration::new(0, "bad", "SELECT 1")]);
+    assert_eq!(
+        bad_mig.run(&pool).await.unwrap_err().kind(),
+        ErrorKind::Migration
+    );
+}

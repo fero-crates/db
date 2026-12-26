@@ -1,0 +1,758 @@
+// Pure-Fero asynchronous MySQL / MariaDB driver (Protocol 4.1 / 8.x).
+
+pub(crate) mod auth;
+pub(crate) mod types;
+pub(crate) mod wire;
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::{self, Debug, Formatter},
+    net::TcpStream,
+    sync::Arc,
+};
+
+use url::{Url, percent_encoding::percent_decode_str};
+
+use crate::{
+    error::{Error, Result},
+    mysql::{
+        auth::perform_handshake,
+        types::{decode_binary_row, decode_text_row, encode_binary_params, mysql_type_name},
+        wire::{
+            CLIENT_DEPRECATE_EOF, MySqlColumnDef, MySqlStream, SERVER_MORE_RESULTS_EXISTS,
+            SERVER_STATUS_IN_TRANS, is_eof_packet, parse_column_def, parse_err_packet,
+            parse_ok_packet, read_lenenc_int,
+        },
+    },
+    pool::{ConnOpener, Pool, PoolConn, PoolConnection, PoolOptions, PoolStats, Transaction},
+    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    rebind::Dialect,
+    value::{Column, Row, Value},
+};
+
+const COM_QUIT: u8 = 0x01;
+const COM_QUERY: u8 = 0x03;
+const COM_PING: u8 = 0x0e;
+const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_CLOSE: u8 = 0x19;
+
+/// TLS negotiation and certificate verification mode for MySQL connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MySqlTlsMode {
+    /// Never negotiate TLS; always use plain TCP.
+    Disable,
+    /// Attempt TLS if advertised by the server; fall back to plain TCP otherwise.
+    Prefer,
+    /// Require TLS encryption without verifying server certificates.
+    Require,
+    /// Require TLS and verify the server certificate chain against trusted CAs.
+    VerifyCa,
+    /// Require TLS and verify both the CA chain and server hostname.
+    VerifyFull,
+}
+
+impl Default for MySqlTlsMode {
+    fn default() -> MySqlTlsMode {
+        MySqlTlsMode::Prefer
+    }
+}
+
+/// Connection parameters for opening a [`MySqlConnection`] or [`MySqlPool`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct MySqlConnectOptions {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    database: String,
+    tls_mode: MySqlTlsMode,
+    statement_cache_capacity: usize,
+}
+
+impl Debug for MySqlConnectOptions {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("MySqlConnectOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("database", &self.database)
+            .field("tls_mode", &self.tls_mode)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish()
+    }
+}
+
+impl Default for MySqlConnectOptions {
+    fn default() -> MySqlConnectOptions {
+        MySqlConnectOptions::new()
+    }
+}
+
+impl MySqlConnectOptions {
+    /// Returns default MySQL options (`127.0.0.1:3306`, user `root`,
+    /// `MySqlTlsMode::Prefer`).
+    pub fn new() -> MySqlConnectOptions {
+        MySqlConnectOptions {
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            username: "root".to_string(),
+            password: String::new(),
+            database: String::new(),
+            tls_mode: MySqlTlsMode::Prefer,
+            statement_cache_capacity: 128,
+        }
+    }
+
+    /// Parses a MySQL connection URL such as
+    /// `mysql://user:pass@localhost:3306/mydb?ssl-mode=disabled`.
+    pub fn from_url(url_str: &str) -> Result<MySqlConnectOptions> {
+        let parsed = Url::parse(url_str)?;
+        let scheme = parsed.scheme();
+        if scheme != "mysql" && scheme != "mariadb" {
+            return Err(Error::configuration(
+                format!(
+                "expected mysql:// or mariadb:// URL scheme, got `{}://`",
+                scheme
+            ),
+            ));
+        }
+        let mut opts = MySqlConnectOptions::new();
+        if let Some(h) = parsed.host_str() {
+            opts.host = strip_ipv6_brackets(h).to_string();
+        }
+        if let Some(p) = parsed.port() {
+            opts.port = p;
+        }
+        if !parsed.username().is_empty() {
+            opts.username = percent_decode(parsed.username());
+        }
+        if let Some(pw) = parsed.password() {
+            opts.password = percent_decode(pw);
+        }
+        let path = parsed.path().trim_start_matches('/');
+        if !path.is_empty() {
+            opts.database = percent_decode(path);
+        }
+        for (k, v) in parsed.query_pairs() {
+            if k.as_ref() == "ssl-mode" || k.as_ref() == "sslmode" {
+                let lower = v.to_ascii_lowercase();
+                opts.tls_mode = match lower.as_str() {
+                    "disabled" | "disable" => MySqlTlsMode::Disable,
+                    "preferred" | "prefer" => MySqlTlsMode::Prefer,
+                    "required" | "require" => MySqlTlsMode::Require,
+                    "verify_ca" | "verify-ca" => MySqlTlsMode::VerifyCa,
+                    "verify_identity" | "verify-full" | "verify_full" => MySqlTlsMode::VerifyFull,
+                    other => {
+                        return Err(Error::configuration(
+                            format!(
+                            "invalid MySQL ssl-mode `{}`",
+                            other
+                        ),
+                        ));
+                    }
+                };
+            }
+        }
+        Ok(opts)
+    }
+
+    /// Sets the target hostname or IP address.
+    pub fn host<S: Into<String>>(mut self, host: S) -> MySqlConnectOptions {
+        let h = host.into();
+        self.host = strip_ipv6_brackets(h.as_str()).to_string();
+        self
+    }
+
+    /// Sets the target TCP port (default `3306`).
+    pub fn port(mut self, port: u16) -> MySqlConnectOptions {
+        self.port = port;
+        self
+    }
+
+    /// Sets the MySQL username.
+    pub fn username<S: Into<String>>(mut self, user: S) -> MySqlConnectOptions {
+        self.username = user.into();
+        self
+    }
+
+    /// Sets the authentication password.
+    pub fn password<S: Into<String>>(mut self, password: S) -> MySqlConnectOptions {
+        self.password = password.into();
+        self
+    }
+
+    /// Sets the default schema/database name.
+    pub fn database<S: Into<String>>(mut self, database: S) -> MySqlConnectOptions {
+        self.database = database.into();
+        self
+    }
+
+    /// Sets the TLS mode (default [`MySqlTlsMode::Prefer`]).
+    pub fn tls_mode(mut self, mode: MySqlTlsMode) -> MySqlConnectOptions {
+        self.tls_mode = mode;
+        self
+    }
+
+    /// Sets the per-connection prepared statement cache capacity (0 disables caching).
+    pub fn statement_cache_capacity(mut self, cap: usize) -> MySqlConnectOptions {
+        self.statement_cache_capacity = cap;
+        self
+    }
+
+    /// Returns the configured host.
+    pub fn get_host(&self) -> &str {
+        self.host.as_str()
+    }
+
+    /// Returns the configured port.
+    pub fn get_port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns the configured username.
+    pub fn get_username(&self) -> &str {
+        self.username.as_str()
+    }
+
+    pub(crate) fn get_password(&self) -> &str {
+        self.password.as_str()
+    }
+
+    /// Returns the configured database name.
+    pub fn get_database(&self) -> &str {
+        self.database.as_str()
+    }
+
+    /// Returns the configured TLS mode.
+    pub fn get_tls_mode(&self) -> MySqlTlsMode {
+        self.tls_mode
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    }
+}
+
+fn format_tcp_addr(host: &str, port: u16) -> String {
+    let bare = strip_ipv6_brackets(host);
+    if bare.contains(':') {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", bare, port)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedStmt {
+    stmt_id: u32,
+    num_params: usize,
+}
+
+/// A single asynchronous MySQL connection.
+pub struct MySqlConnection {
+    stream: MySqlStream,
+    connection_id: u32,
+    capabilities: u32,
+    status_flags: u16,
+    dirty: bool,
+    stmt_cache: HashMap<String, PreparedStmt>,
+    stmt_order: VecDeque<String>,
+    stmt_cap: usize,
+}
+
+impl MySqlConnection {
+    /// Opens and authenticates a standalone MySQL connection.
+    pub async fn connect_with(options: &MySqlConnectOptions) -> Result<MySqlConnection> {
+        let addr = format_tcp_addr(options.host.as_str(), options.port);
+        let tcp = TcpStream::connect(addr.as_str()).await?;
+        let _ = tcp.set_nodelay(true);
+
+        let stream = MySqlStream::plain(tcp);
+        let (stream, connection_id, capabilities, status_flags) =
+            perform_handshake(stream, options).await?;
+
+        Ok(MySqlConnection {
+            stream,
+            connection_id,
+            capabilities,
+            status_flags,
+            dirty: false,
+            stmt_cache: HashMap::new(),
+            stmt_order: VecDeque::new(),
+            stmt_cap: options.statement_cache_capacity,
+        })
+    }
+
+    /// Returns the server-assigned MySQL connection/thread ID.
+    pub fn connection_id(&self) -> u32 {
+        self.connection_id
+    }
+
+    /// Sends `COM_PING` to verify that the connection is still responsive.
+    pub async fn ping(&mut self) -> Result<()> {
+        self.dirty = true;
+        self.stream.reset_seq();
+        self.stream.write_packet(&[COM_PING]).await?;
+        let pkt = self.stream.read_packet().await?;
+        if pkt.is_empty() {
+            return Err(Error::protocol("empty COM_PING response"));
+        }
+        if pkt[0] == 0xff {
+            self.dirty = false;
+            return Err(Error::database(parse_err_packet(pkt.as_slice())));
+        }
+        let ok = parse_ok_packet(pkt.as_slice())?;
+        self.status_flags = ok.status_flags;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Sends `COM_QUIT` to close the connection gracefully.
+    pub async fn close(mut self) -> Result<()> {
+        self.stream.reset_seq();
+        self.stream.write_packet(&[COM_QUIT]).await
+    }
+
+    fn deprecate_eof(&self) -> bool {
+        (self.capabilities & CLIENT_DEPRECATE_EOF) != 0
+    }
+
+    async fn run_text_query(&mut self, sql: &str) -> Result<(Vec<Row>, ExecuteResult)> {
+        self.dirty = true;
+        self.stream.reset_seq();
+        let mut req = Vec::with_capacity(1 + sql.len());
+        req.push(COM_QUERY);
+        req.extend_from_slice(sql.as_bytes());
+        self.stream.write_packet(req.as_slice()).await?;
+        self.read_resultset(false).await
+    }
+
+    async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmt> {
+        if let Some(&stmt) = self.stmt_cache.get(sql) {
+            return Ok(stmt);
+        }
+        if self.stmt_cap > 0 && self.stmt_order.len() >= self.stmt_cap {
+            if let Some(old_sql) = self.stmt_order.pop_front() {
+                if let Some(old_stmt) = self.stmt_cache.remove(old_sql.as_str()) {
+                    self.close_stmt(old_stmt.stmt_id).await?;
+                }
+            }
+        }
+
+        self.dirty = true;
+        self.stream.reset_seq();
+        let mut req = Vec::with_capacity(1 + sql.len());
+        req.push(COM_STMT_PREPARE);
+        req.extend_from_slice(sql.as_bytes());
+        self.stream.write_packet(req.as_slice()).await?;
+
+        let resp = self.stream.read_packet().await?;
+        if resp.is_empty() {
+            return Err(Error::protocol("empty COM_STMT_PREPARE response"));
+        }
+        if resp[0] == 0xff {
+            self.dirty = false;
+            return Err(Error::database(parse_err_packet(resp.as_slice())));
+        }
+        if resp[0] != 0x00 || resp.len() < 12 {
+            return Err(Error::protocol("invalid COM_STMT_PREPARE_OK packet"));
+        }
+        let stmt_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
+        let num_columns = u16::from_le_bytes([resp[5], resp[6]]) as usize;
+        let num_params = u16::from_le_bytes([resp[7], resp[8]]) as usize;
+
+        if num_params > 0 {
+            for _ in 0..num_params {
+                let _ = self.stream.read_packet().await?;
+            }
+            if !self.deprecate_eof() {
+                let _ = self.stream.read_packet().await?;
+            }
+        }
+        if num_columns > 0 {
+            for _ in 0..num_columns {
+                let _ = self.stream.read_packet().await?;
+            }
+            if !self.deprecate_eof() {
+                let _ = self.stream.read_packet().await?;
+            }
+        }
+
+        self.dirty = false;
+        let prepared = PreparedStmt {
+            stmt_id,
+            num_params,
+        };
+        if self.stmt_cap > 0 {
+            self.stmt_cache.insert(sql.to_string(), prepared);
+            self.stmt_order.push_back(sql.to_string());
+        }
+        Ok(prepared)
+    }
+
+    async fn close_stmt(&mut self, stmt_id: u32) -> Result<()> {
+        self.dirty = true;
+        self.stream.reset_seq();
+        let mut req = [0u8; 5];
+        req[0] = COM_STMT_CLOSE;
+        req[1..5].copy_from_slice(&stmt_id.to_le_bytes());
+        self.stream.write_packet(&req).await?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    async fn run_prepared(
+        &mut self,
+        sql: &str,
+        args: &[Value],
+    ) -> Result<(Vec<Row>, ExecuteResult)> {
+        let prepared = self.prepare_stmt(sql).await?;
+        if args.len() != prepared.num_params {
+            if self.stmt_cap == 0 {
+                let _ = self.close_stmt(prepared.stmt_id).await;
+            }
+            return Err(Error::configuration(
+                format!(
+                "MySQL prepared statement expects {} parameter(s), but {} were bound",
+                prepared.num_params,
+                args.len()
+            ),
+            ));
+        }
+
+        self.dirty = true;
+        self.stream.reset_seq();
+        let mut req = Vec::with_capacity(32 + args.len() * 16);
+        req.push(COM_STMT_EXECUTE);
+        req.extend_from_slice(&prepared.stmt_id.to_le_bytes());
+        req.push(0x00); // CURSOR_TYPE_NO_CURSOR
+        req.extend_from_slice(&1u32.to_le_bytes()); // iteration_count = 1
+        encode_binary_params(&mut req, args);
+
+        self.stream.write_packet(req.as_slice()).await?;
+        let res = self.read_resultset(true).await;
+        if self.stmt_cap == 0 && !self.dirty {
+            let _ = self.close_stmt(prepared.stmt_id).await;
+        }
+        res
+    }
+
+    async fn read_resultset(&mut self, binary: bool) -> Result<(Vec<Row>, ExecuteResult)> {
+        let first = self.stream.read_packet().await?;
+        if first.is_empty() {
+            return Err(Error::protocol("empty MySQL response packet"));
+        }
+        if first[0] == 0xff {
+            self.dirty = false;
+            return Err(Error::database(parse_err_packet(first.as_slice())));
+        }
+        if first[0] == 0xfb {
+            return Err(Error::protocol(
+                "MySQL LOCAL INFILE requests are not supported",
+            ));
+        }
+        if first[0] == 0x00 {
+            let ok = parse_ok_packet(first.as_slice())?;
+            self.status_flags = ok.status_flags;
+            self.dirty = (self.status_flags & SERVER_MORE_RESULTS_EXISTS) != 0;
+            let last_id = if ok.last_insert_id > 0 {
+                Some(ok.last_insert_id)
+            } else {
+                None
+            };
+            return Ok((Vec::new(), ExecuteResult::new(ok.affected_rows, last_id)));
+        }
+
+        // Column count packet
+        let mut pos = 0usize;
+        let col_count = read_lenenc_int(first.as_slice(), &mut pos)? as usize;
+        let mut defs: Vec<MySqlColumnDef> = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            let col_pkt = self.stream.read_packet().await?;
+            defs.push(parse_column_def(col_pkt.as_slice())?);
+        }
+        if !self.deprecate_eof() {
+            let eof = self.stream.read_packet().await?;
+            if !is_eof_packet(eof.as_slice()) {
+                return Err(Error::protocol(
+                    "expected EOF packet after MySQL column defs",
+                ));
+            }
+        }
+
+        let columns = Arc::new(build_columns(defs.as_slice()));
+        let mut rows: Vec<Row> = Vec::new();
+        let mut pending_err: Option<Error> = None;
+
+        loop {
+            let pkt = self.stream.read_packet().await?;
+            if pkt.is_empty() {
+                return Err(Error::protocol("empty MySQL row packet"));
+            }
+            if pkt[0] == 0xff {
+                self.dirty = false;
+                return Err(Error::database(parse_err_packet(pkt.as_slice())));
+            }
+            if self.deprecate_eof() {
+                // With CLIENT_DEPRECATE_EOF, resultsets terminate with an 0xfe OK_Packet
+                // (which may exceed 8 bytes when carrying info or session-state data).
+                if pkt[0] == 0xfe && (binary || pkt.len() < 0x00ff_ffff) {
+                    let ok = parse_ok_packet(pkt.as_slice())?;
+                    self.status_flags = ok.status_flags;
+                    self.dirty = (self.status_flags & SERVER_MORE_RESULTS_EXISTS) != 0;
+                    break;
+                }
+            } else if is_eof_packet(pkt.as_slice()) {
+                if pkt.len() >= 5 {
+                    self.status_flags = u16::from_le_bytes([pkt[3], pkt[4]]);
+                }
+                self.dirty = (self.status_flags & SERVER_MORE_RESULTS_EXISTS) != 0;
+                break;
+            }
+            if pending_err.is_none() {
+                let decoded = if binary {
+                    decode_binary_row(pkt.as_slice(), defs.as_slice(), &columns)
+                } else {
+                    decode_text_row(pkt.as_slice(), defs.as_slice(), &columns)
+                };
+                match decoded {
+                    Ok(row) => rows.push(row),
+                    Err(e) => pending_err = Some(e),
+                }
+            }
+        }
+        if let Some(err) = pending_err {
+            return Err(err);
+        }
+        Ok((rows, ExecuteResult::new(0, None)))
+    }
+}
+
+impl<'c> Executor for &'c mut MySqlConnection {
+    fn dialect(&self) -> Dialect {
+        Dialect::MySql
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move {
+            let (_, res) = if args.is_empty() {
+                self.run_text_query(sql.as_str()).await?
+            } else {
+                self.run_prepared(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(res)
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move {
+            let (rows, _) = if args.is_empty() {
+                self.run_text_query(sql.as_str()).await?
+            } else {
+                self.run_prepared(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(rows)
+        })
+    }
+}
+
+impl PoolConnection for MySqlConnection {
+    fn dialect(&self) -> Dialect {
+        Dialect::MySql
+    }
+
+    fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move { MySqlConnection::ping(self).await })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty || (self.status_flags & SERVER_STATUS_IN_TRANS) != 0
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        box_future(async move {
+            let (_, res) = if args.is_empty() {
+                self.run_text_query(sql.as_str()).await?
+            } else {
+                self.run_prepared(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(res)
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        box_future(async move {
+            let (rows, _) = if args.is_empty() {
+                self.run_text_query(sql.as_str()).await?
+            } else {
+                self.run_prepared(sql.as_str(), args.as_slice()).await?
+            };
+            Ok(rows)
+        })
+    }
+
+    fn begin<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_text_query("BEGIN").await?;
+            Ok(())
+        })
+    }
+
+    fn commit<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_text_query("COMMIT").await?;
+            Ok(())
+        })
+    }
+
+    fn rollback<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        box_future(async move {
+            let _ = self.run_text_query("ROLLBACK").await?;
+            Ok(())
+        })
+    }
+}
+
+/// Asynchronous connection pool for MySQL / MariaDB.
+#[derive(Clone)]
+pub struct MySqlPool {
+    inner: Pool,
+}
+
+/// Checked-out MySQL connection handle.
+pub type MySqlPoolConn = PoolConn;
+
+/// Active MySQL transaction.
+pub type MySqlTransaction = Transaction;
+
+impl MySqlPool {
+    /// Connects a MySQL pool from a connection URL (e.g.
+    /// `mysql://user:pass@localhost:3306/mydb`) using default [`PoolOptions`].
+    pub async fn connect(url: &str) -> Result<MySqlPool> {
+        let opts = MySqlConnectOptions::from_url(url)?;
+        MySqlPool::connect_with_options(opts, PoolOptions::new()).await
+    }
+
+    /// Connects a MySQL pool using explicit [`MySqlConnectOptions`] and default
+    /// [`PoolOptions`].
+    pub async fn connect_with(options: MySqlConnectOptions) -> Result<MySqlPool> {
+        MySqlPool::connect_with_options(options, PoolOptions::new()).await
+    }
+
+    /// Connects a MySQL pool from a connection URL with custom [`PoolOptions`].
+    pub async fn connect_url_with(url: &str, pool_options: PoolOptions) -> Result<MySqlPool> {
+        let opts = MySqlConnectOptions::from_url(url)?;
+        MySqlPool::connect_with_options(opts, pool_options).await
+    }
+
+    /// Connects a MySQL pool with explicit [`MySqlConnectOptions`] and
+    /// [`PoolOptions`].
+    pub async fn connect_with_options(
+        options: MySqlConnectOptions,
+        pool_options: PoolOptions,
+    ) -> Result<MySqlPool> {
+        let opener: ConnOpener = Arc::new(Box::new(move || {
+            let opts = options.clone();
+            box_future(async move {
+                let conn = MySqlConnection::connect_with(&opts).await?;
+                let boxed: Box<dyn PoolConnection> = Box::new(conn);
+                Ok(boxed)
+            })
+        }));
+        let inner = Pool::connect_with_opener(Dialect::MySql, pool_options, opener).await?;
+        Ok(MySqlPool { inner })
+    }
+
+    /// Returns the SQL [`Dialect`] (`Dialect::MySql`).
+    pub fn dialect(&self) -> Dialect {
+        Dialect::MySql
+    }
+
+    /// Returns a snapshot of pool utilization.
+    pub fn stats(&self) -> PoolStats {
+        self.inner.stats()
+    }
+
+    /// Closes the pool and drops idle connections.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    /// Checks out a pooled MySQL connection.
+    pub async fn acquire(&self) -> Result<MySqlPoolConn> {
+        self.inner.acquire().await
+    }
+
+    /// Starts a MySQL transaction on a pooled connection.
+    pub async fn begin(&self) -> Result<MySqlTransaction> {
+        self.inner.begin().await
+    }
+}
+
+impl<'p> Executor for &'p MySqlPool {
+    fn dialect(&self) -> Dialect {
+        Dialect::MySql
+    }
+
+    fn execute_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<ExecuteResult>> {
+        let pool = self.inner.clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.execute_inner(sql, args).await
+        })
+    }
+
+    fn fetch_all_raw<'a>(
+        &'a mut self,
+        sql: String,
+        args: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Vec<Row>>> {
+        let pool = self.inner.clone();
+        box_future(async move {
+            let mut conn = pool.acquire().await?;
+            conn.fetch_all_inner(sql, args).await
+        })
+    }
+}
+
+fn build_columns(defs: &[MySqlColumnDef]) -> Vec<Column> {
+    let mut cols = Vec::with_capacity(defs.len());
+    for (idx, d) in defs.iter().enumerate() {
+        cols.push(Column {
+            name: d.name.clone(),
+            type_name: mysql_type_name(d.col_type, d.flags, d.charset).to_string(),
+            ordinal: idx,
+        });
+    }
+    cols
+}

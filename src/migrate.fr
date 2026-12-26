@@ -1,0 +1,195 @@
+// Lightweight versioned SQL schema migrator.
+
+use std::collections::HashSet;
+
+use crate::{
+    error::{Error, Result},
+    query::Executor,
+    rebind::{Dialect, split_sql_statements},
+    value::Value,
+};
+
+/// A single versioned SQL schema migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Migration {
+    /// Strictly positive, unique migration version number (applied in ascending order).
+    pub version: i64,
+    /// Human-readable description recorded in the migrations table.
+    pub description: String,
+    /// SQL statement(s) to execute when applying this migration.
+    pub sql: String,
+}
+
+impl Migration {
+    /// Creates a new [`Migration`].
+    pub fn new<D: Into<String>, S: Into<String>>(
+        version: i64,
+        description: D,
+        sql: S,
+    ) -> Migration {
+        Migration {
+            version,
+            description: description.into(),
+            sql: sql.into(),
+        }
+    }
+}
+
+/// Applies ordered [`Migration`]s and tracks applied versions in a database
+/// table (defaults to `_fero_migrations`).
+#[derive(Clone, Debug)]
+pub struct Migrator {
+    migrations: Vec<Migration>,
+    table_name: String,
+}
+
+impl Migrator {
+    /// Creates a [`Migrator`] for the given list of [`Migration`]s.
+    pub fn new(migrations: Vec<Migration>) -> Migrator {
+        Migrator {
+            migrations,
+            table_name: "_fero_migrations".to_string(),
+        }
+    }
+
+    /// Overrides the tracking table name (must start with an ASCII letter or
+    /// `_`, followed by ASCII letters, digits, or `_`).
+    pub fn with_table<S: Into<String>>(mut self, table_name: S) -> Migrator {
+        self.table_name = table_name.into();
+        self
+    }
+
+    /// Runs all pending migrations in ascending version order and returns the
+    /// list of newly applied version numbers.
+    ///
+    /// Pass a `&mut Transaction` (for transactional DDL databases such as
+    /// PostgreSQL) or `&mut PoolConn` when you want all migrations and version
+    /// inserts to execute on a single session.
+    pub async fn run<E: Executor>(&self, mut executor: E) -> Result<Vec<i64>> {
+        validate_table_name(self.table_name.as_str())?;
+
+        let mut ordered = self.migrations.clone();
+        ordered.sort_by_key(|m| m.version);
+        for m in ordered.iter() {
+            if m.version <= 0 {
+                return Err(Error::migration(
+                    format!(
+                    "migration version {} must be strictly positive",
+                    m.version
+                ),
+                ));
+            }
+        }
+        for w in ordered.windows(2) {
+            if w[0].version == w[1].version {
+                return Err(Error::migration(
+                    format!(
+                    "duplicate migration version {}",
+                    w[0].version
+                ),
+                ));
+            }
+        }
+
+        let dialect = executor.dialect();
+        let create_sql = format!(
+            "CREATE TABLE IF NOT EXISTS {} (version BIGINT PRIMARY KEY, description VARCHAR(255) NOT NULL)",
+            self.table_name
+        );
+        executor.execute_raw(create_sql, Vec::new()).await?;
+
+        let select_sql = format!(
+            "SELECT version FROM {} ORDER BY version ASC",
+            self.table_name
+        );
+        let existing_rows = executor.fetch_all_raw(select_sql, Vec::new()).await?;
+        let mut applied: HashSet<i64> = HashSet::new();
+        for row in existing_rows.iter() {
+            let v: i64 = row.try_get(0usize)?;
+            applied.insert(v);
+        }
+
+        let insert_sql = match dialect {
+            Dialect::Postgres => {
+                format!(
+                "INSERT INTO {} (version, description) VALUES ($1, $2)",
+                self.table_name
+            )
+            }
+            Dialect::MySql => {
+                format!(
+                "INSERT INTO {} (version, description) VALUES (?, ?)",
+                self.table_name
+            )
+            }
+        };
+
+        let mut newly_applied: Vec<i64> = Vec::new();
+        for m in ordered.iter() {
+            if applied.contains(&m.version) {
+                continue;
+            }
+            if dialect == Dialect::MySql {
+                // MySQL COM_QUERY executes one statement at a time when
+                // CLIENT_MULTI_STATEMENTS is not negotiated.
+                let stmts = split_sql_statements(m.sql.as_str(), dialect);
+                for stmt in stmts.into_iter() {
+                    executor.execute_raw(stmt, Vec::new()).await.map_err(|e| {
+                        Error::migration(
+                            format!(
+                                "migration {} (`{}`) failed: {}",
+                                m.version, m.description, e
+                            ),
+                        )
+                    })?;
+                }
+            } else {
+                executor
+                    .execute_raw(m.sql.clone(), Vec::new())
+                    .await
+                    .map_err(|e| {
+                        Error::migration(
+                            format!(
+                            "migration {} (`{}`) failed: {}",
+                            m.version, m.description, e
+                        ),
+                        )
+                    })?;
+            }
+            executor
+                .execute_raw(
+                    insert_sql.clone(),
+                    vec![Value::I64(m.version), Value::Text(m.description.clone())],
+                )
+                .await?;
+            newly_applied.push(m.version);
+        }
+        Ok(newly_applied)
+    }
+}
+
+fn validate_table_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::migration("migration table name cannot be empty"));
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(Error::migration(
+            format!(
+            "invalid migration table name `{}`: must start with an ASCII letter or `_`",
+            name
+        ),
+        ));
+    }
+    for b in bytes.iter() {
+        if !(*b).is_ascii_alphanumeric() && *b != b'_' {
+            return Err(Error::migration(
+                format!(
+                "invalid migration table name `{}`: only ASCII letters, digits, and `_` are allowed",
+                name
+            ),
+            ));
+        }
+    }
+    Ok(())
+}
