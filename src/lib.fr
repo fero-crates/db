@@ -82,7 +82,7 @@ mod query;
 mod rebind;
 mod value;
 
-/// Low-level driver extension points for building custom [`Pool`] backends.
+/// Low-level driver extension points for building custom [`Pool`](crate::Pool) backends.
 pub mod driver {
     pub use crate::pool::{ConnOpener, PoolConnection};
 }
