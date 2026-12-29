@@ -106,6 +106,8 @@ impl PgStream {
     /// Reads one backend message `(tag, payload)` where `payload` excludes the
     /// 4-byte length field.
     pub(crate) async fn read_message(&mut self) -> Result<(u8, Vec<u8>)> {
+        // Nothing is taken from the buffer before the whole message is there, so a caller
+        // that gives up while waiting leaves it at a message boundary.
         self.ensure_bytes(5).await?;
         let tag = self.read_buf[self.read_pos];
         let len_u32 = u32::from_be_bytes([
@@ -114,7 +116,6 @@ impl PgStream {
             self.read_buf[self.read_pos + 3],
             self.read_buf[self.read_pos + 4],
         ]);
-        self.read_pos += 5;
 
         if len_u32 < 4 {
             return Err(Error::protocol(
@@ -133,9 +134,10 @@ impl PgStream {
             ),
             ));
         }
-        self.ensure_bytes(payload_len).await?;
-        let payload = self.read_buf[self.read_pos..self.read_pos + payload_len].to_vec();
-        self.read_pos += payload_len;
+        self.ensure_bytes(5 + payload_len).await?;
+        let start = self.read_pos + 5;
+        let payload = self.read_buf[start..start + payload_len].to_vec();
+        self.read_pos = start + payload_len;
         if self.read_pos == self.read_buf.len() {
             self.read_buf.clear();
             self.read_pos = 0;
@@ -168,6 +170,9 @@ pub(crate) fn encode_startup(
     }
     push_cstr(&mut body, "client_encoding")?;
     push_cstr(&mut body, "UTF8")?;
+    // Dates are decoded from their ISO text; the server may have another default.
+    push_cstr(&mut body, "DateStyle")?;
+    push_cstr(&mut body, "ISO")?;
     if let Some(app) = app_name {
         if !app.is_empty() {
             push_cstr(&mut body, "application_name")?;
@@ -213,19 +218,19 @@ pub(crate) fn encode_simple_query(sql: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn encode_parse(stmt_name: &str, sql: &str, param_oids: &[u32]) -> Result<Vec<u8>> {
-    if param_oids.len() > i16::MAX as usize {
+    if param_oids.len() > u16::MAX as usize {
         return Err(Error::configuration(
             format!(
             "too many PostgreSQL parameters: {} (max {})",
             param_oids.len(),
-            i16::MAX
+            u16::MAX
         ),
         ));
     }
     let mut body = Vec::with_capacity(stmt_name.len() + sql.len() + 4 + param_oids.len() * 4);
     push_cstr(&mut body, stmt_name)?;
     push_cstr(&mut body, sql)?;
-    body.extend_from_slice(&(param_oids.len() as i16).to_be_bytes());
+    body.extend_from_slice(&(param_oids.len() as u16).to_be_bytes());
     for oid in param_oids.iter() {
         body.extend_from_slice(&oid.to_be_bytes());
     }
@@ -237,12 +242,12 @@ pub(crate) fn encode_bind(
     stmt_name: &str,
     params: &[Option<Vec<u8>>],
 ) -> Result<Vec<u8>> {
-    if params.len() > i16::MAX as usize {
+    if params.len() > u16::MAX as usize {
         return Err(Error::configuration(
             format!(
             "too many PostgreSQL bind parameters: {} (max {})",
             params.len(),
-            i16::MAX
+            u16::MAX
         ),
         ));
     }
@@ -252,7 +257,7 @@ pub(crate) fn encode_bind(
     // Parameter format codes: 0 (all text format)
     body.extend_from_slice(&0i16.to_be_bytes());
     // Parameter values
-    body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    body.extend_from_slice(&(params.len() as u16).to_be_bytes());
     for p in params.iter() {
         match p {
             None => body.extend_from_slice(&(-1i32).to_be_bytes()),
@@ -298,6 +303,12 @@ pub(crate) fn encode_close(kind: u8, name: &str) -> Result<Vec<u8>> {
     body.push(kind);
     push_cstr(&mut body, name)?;
     frame_message(b'C', body.as_slice())
+}
+
+pub(crate) fn encode_copy_fail(reason: &str) -> Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(reason.len() + 1);
+    push_cstr(&mut body, reason)?;
+    frame_message(b'f', body.as_slice())
 }
 
 pub(crate) fn encode_terminate() -> [u8; 5] {

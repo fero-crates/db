@@ -5,8 +5,8 @@ use url::Url;
 
 use crate::{
     error::Result,
-    pool::{PoolOptions, PoolStats, Transaction},
-    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    pool::{PoolConn, PoolOptions, PoolStats, Transaction},
+    query::{BoxFuture, ExecuteResult, Executor, SessionScope, box_future},
     rebind::Dialect,
     value::{Row, Value},
 };
@@ -95,6 +95,11 @@ impl<'p> Executor for &'p AnyPool {
         true
     }
 
+    fn checkout<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<PoolConn>>> {
+        let pool = self.inner.clone();
+        box_future(async move { pool.acquire().await.map(Some) })
+    }
+
     fn execute_raw<'a>(
         &'a mut self,
         sql: String,
@@ -123,6 +128,10 @@ impl<'p> Executor for &'p mut AnyTransaction {
         true
     }
 
+    fn session_scope(&self) -> SessionScope {
+        SessionScope::Transaction
+    }
+
     fn execute_raw<'a>(
         &'a mut self,
         sql: String,
@@ -145,7 +154,7 @@ mod inner {
     use crate::{
         error::{Error, Result},
         mysql::MySqlPool,
-        pool::{PoolOptions, PoolStats, Transaction},
+        pool::{PoolConn, PoolOptions, PoolStats, Transaction},
         postgres::PgPool,
         query::ExecuteResult,
         rebind::Dialect,
@@ -201,6 +210,13 @@ mod inner {
             }
         }
 
+        pub(super) async fn acquire(&self) -> Result<PoolConn> {
+            match self {
+                AnyPoolInner::Pg(p) => p.acquire().await,
+                AnyPoolInner::MySql(p) => p.acquire().await,
+            }
+        }
+
         pub(super) async fn begin(&self) -> Result<Transaction> {
             match self {
                 AnyPoolInner::Pg(p) => p.begin().await,
@@ -248,7 +264,7 @@ mod inner {
 mod inner {
     use crate::{
         error::{Error, Result},
-        pool::{PoolOptions, PoolStats, Transaction},
+        pool::{PoolConn, PoolOptions, PoolStats, Transaction},
         postgres::PgPool,
         query::ExecuteResult,
         rebind::Dialect,
@@ -292,6 +308,10 @@ mod inner {
             self.0.close();
         }
 
+        pub(super) async fn acquire(&self) -> Result<PoolConn> {
+            self.0.acquire().await
+        }
+
         pub(super) async fn begin(&self) -> Result<Transaction> {
             self.0.begin().await
         }
@@ -321,7 +341,7 @@ mod inner {
     use crate::{
         error::{Error, Result},
         mysql::MySqlPool,
-        pool::{PoolOptions, PoolStats, Transaction},
+        pool::{PoolConn, PoolOptions, PoolStats, Transaction},
         query::ExecuteResult,
         rebind::Dialect,
         value::{Row, Value},
@@ -360,6 +380,10 @@ mod inner {
 
         pub(super) fn close(&self) {
             self.0.close();
+        }
+
+        pub(super) async fn acquire(&self) -> Result<PoolConn> {
+            self.0.acquire().await
         }
 
         pub(super) async fn begin(&self) -> Result<Transaction> {

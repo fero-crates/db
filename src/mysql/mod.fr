@@ -25,10 +25,13 @@ use crate::{
         },
     },
     pool::{ConnOpener, Pool, PoolConn, PoolConnection, PoolOptions, PoolStats, Transaction},
-    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    query::{BoxFuture, ExecuteResult, Executor, SessionScope, box_future},
     rebind::Dialect,
     value::{Column, Row, Value},
 };
+
+/// More columns than any MySQL result can have (4096 in a table, 16 bits in the protocol).
+const MAX_COLUMNS: usize = u16::MAX as usize;
 
 const COM_QUIT: u8 = 0x01;
 const COM_QUERY: u8 = 0x03;
@@ -68,6 +71,8 @@ pub struct MySqlConnectOptions {
     database: String,
     tls_mode: MySqlTlsMode,
     statement_cache_capacity: usize,
+    utc_session: bool,
+    cleartext_password: bool,
 }
 
 impl Debug for MySqlConnectOptions {
@@ -80,6 +85,8 @@ impl Debug for MySqlConnectOptions {
             .field("database", &self.database)
             .field("tls_mode", &self.tls_mode)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("utc_session", &self.utc_session)
+            .field("allow_cleartext_password", &self.cleartext_password)
             .finish()
     }
 }
@@ -102,6 +109,8 @@ impl MySqlConnectOptions {
             database: String::new(),
             tls_mode: MySqlTlsMode::Prefer,
             statement_cache_capacity: 128,
+            utc_session: true,
+            cleartext_password: false,
         }
     }
 
@@ -201,6 +210,30 @@ impl MySqlConnectOptions {
         self
     }
 
+    /// Sets whether each new connection runs `SET time_zone = '+00:00'` (default `true`).
+    ///
+    /// MySQL gives `TIMESTAMP` values and `NOW()` in the time zone of the session, without
+    /// naming it, and `DateTime<Utc>` takes them as UTC. With `false` the server's time zone
+    /// stays and such values are off by its offset, unless it is UTC.
+    pub fn utc_session(mut self, utc: bool) -> MySqlConnectOptions {
+        self.utc_session = utc;
+        self
+    }
+
+    /// Allows sending the password as it is over a connection without TLS, when the server
+    /// asks for the `mysql_clear_password` plugin (default `false`).
+    ///
+    /// Anyone on the way, or anyone who answers in place of the server, then gets the
+    /// password. Over TLS the plugin always works.
+    pub fn allow_cleartext_password(mut self, allow: bool) -> MySqlConnectOptions {
+        self.cleartext_password = allow;
+        self
+    }
+
+    pub(crate) fn sends_cleartext_password(&self) -> bool {
+        self.cleartext_password
+    }
+
     /// Returns the configured host.
     pub fn get_host(&self) -> &str {
         self.host.as_str()
@@ -281,7 +314,7 @@ impl MySqlConnection {
         let (stream, connection_id, capabilities, status_flags) =
             perform_handshake(stream, options).await?;
 
-        Ok(MySqlConnection {
+        let mut conn = MySqlConnection {
             stream,
             connection_id,
             capabilities,
@@ -290,7 +323,12 @@ impl MySqlConnection {
             stmt_cache: HashMap::new(),
             stmt_order: VecDeque::new(),
             stmt_cap: options.statement_cache_capacity,
-        })
+        };
+        if options.utc_session {
+            // TIMESTAMP values travel in the session's time zone and without an offset.
+            let _ = conn.run_text_query("SET time_zone = '+00:00'").await?;
+        }
+        Ok(conn)
     }
 
     /// Returns the server-assigned MySQL connection/thread ID.
@@ -300,8 +338,7 @@ impl MySqlConnection {
 
     /// Sends `COM_PING` to verify that the connection is still responsive.
     pub async fn ping(&mut self) -> Result<()> {
-        self.dirty = true;
-        self.stream.reset_seq();
+        self.start_command()?;
         self.stream.write_packet(&[COM_PING]).await?;
         let pkt = self.stream.read_packet().await?;
         if pkt.is_empty() {
@@ -323,13 +360,27 @@ impl MySqlConnection {
         self.stream.write_packet(&[COM_QUIT]).await
     }
 
+    /// Marks the connection dirty before any wire I/O; the answer read to its end cleans it.
+    ///
+    /// A connection still dirty has the unread answer of a query that was cancelled, which
+    /// would be taken for the answer of the next one.
+    fn start_command(&mut self) -> Result<()> {
+        if self.dirty {
+            return Err(Error::protocol(
+                "an earlier query on this MySQL connection was cancelled or failed before its answer was read; use another connection",
+            ));
+        }
+        self.dirty = true;
+        self.stream.reset_seq();
+        Ok(())
+    }
+
     fn deprecate_eof(&self) -> bool {
         (self.capabilities & CLIENT_DEPRECATE_EOF) != 0
     }
 
     async fn run_text_query(&mut self, sql: &str) -> Result<(Vec<Row>, ExecuteResult)> {
-        self.dirty = true;
-        self.stream.reset_seq();
+        self.start_command()?;
         let mut req = Vec::with_capacity(1 + sql.len());
         req.push(COM_QUERY);
         req.extend_from_slice(sql.as_bytes());
@@ -349,8 +400,7 @@ impl MySqlConnection {
             }
         }
 
-        self.dirty = true;
-        self.stream.reset_seq();
+        self.start_command()?;
         let mut req = Vec::with_capacity(1 + sql.len());
         req.push(COM_STMT_PREPARE);
         req.extend_from_slice(sql.as_bytes());
@@ -401,8 +451,7 @@ impl MySqlConnection {
     }
 
     async fn close_stmt(&mut self, stmt_id: u32) -> Result<()> {
-        self.dirty = true;
-        self.stream.reset_seq();
+        self.start_command()?;
         let mut req = [0u8; 5];
         req[0] = COM_STMT_CLOSE;
         req[1..5].copy_from_slice(&stmt_id.to_le_bytes());
@@ -430,8 +479,7 @@ impl MySqlConnection {
             ));
         }
 
-        self.dirty = true;
-        self.stream.reset_seq();
+        self.start_command()?;
         let mut req = Vec::with_capacity(32 + args.len() * 16);
         req.push(COM_STMT_EXECUTE);
         req.extend_from_slice(&prepared.stmt_id.to_le_bytes());
@@ -447,7 +495,21 @@ impl MySqlConnection {
         res
     }
 
+    /// Reads the whole answer. A `CALL` may give several results; the first is returned, the
+    /// others are read and dropped so that the next command gets its own answer.
     async fn read_resultset(&mut self, binary: bool) -> Result<(Vec<Row>, ExecuteResult)> {
+        let mut res = self.read_one_result(binary).await;
+        while (self.status_flags & SERVER_MORE_RESULTS_EXISTS) != 0 {
+            let next = self.read_one_result(binary).await;
+            if let (Ok(_), Err(e)) = (&res, next) {
+                res = Err(e);
+            }
+        }
+        res
+    }
+
+    async fn read_one_result(&mut self, binary: bool) -> Result<(Vec<Row>, ExecuteResult)> {
+        self.status_flags &= !SERVER_MORE_RESULTS_EXISTS;
         let first = self.stream.read_packet().await?;
         if first.is_empty() {
             return Err(Error::protocol("empty MySQL response packet"));
@@ -476,6 +538,14 @@ impl MySqlConnection {
         // Column count packet
         let mut pos = 0usize;
         let col_count = read_lenenc_int(first.as_slice(), &mut pos)? as usize;
+        if col_count > MAX_COLUMNS {
+            return Err(Error::protocol(
+                format!(
+                "MySQL result with {} columns",
+                col_count
+            ),
+            ));
+        }
         let mut defs: Vec<MySqlColumnDef> = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             let col_pkt = self.stream.read_packet().await?;
@@ -541,6 +611,10 @@ impl MySqlConnection {
 impl<'c> Executor for &'c mut MySqlConnection {
     fn dialect(&self) -> Dialect {
         Dialect::MySql
+    }
+
+    fn session_scope(&self) -> SessionScope {
+        SessionScope::Connection
     }
 
     fn execute_raw<'a>(
@@ -718,6 +792,11 @@ impl MySqlPool {
 impl<'p> Executor for &'p MySqlPool {
     fn dialect(&self) -> Dialect {
         Dialect::MySql
+    }
+
+    fn checkout<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<PoolConn>>> {
+        let pool = self.inner.clone();
+        box_future(async move { pool.acquire().await.map(Some) })
     }
 
     fn execute_raw<'a>(

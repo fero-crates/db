@@ -152,9 +152,6 @@ impl MySqlStream {
             let b1 = self.read_buf[self.read_pos + 1] as usize;
             let b2 = self.read_buf[self.read_pos + 2] as usize;
             let seq = self.read_buf[self.read_pos + 3];
-            self.read_pos += 4;
-            self.seq_id = seq.wrapping_add(1);
-
             let chunk_len = b0 | (b1 << 8) | (b2 << 16);
             if out.len() + chunk_len > MAX_TOTAL_PACKET {
                 return Err(Error::protocol(
@@ -164,9 +161,11 @@ impl MySqlStream {
                 ),
                 ));
             }
-            self.ensure_bytes(chunk_len).await?;
-            out.extend_from_slice(&self.read_buf[self.read_pos..self.read_pos + chunk_len]);
-            self.read_pos += chunk_len;
+            self.ensure_bytes(4 + chunk_len).await?;
+            self.seq_id = seq.wrapping_add(1);
+            let start = self.read_pos + 4;
+            out.extend_from_slice(&self.read_buf[start..start + chunk_len]);
+            self.read_pos = start + chunk_len;
             if self.read_pos == self.read_buf.len() {
                 self.read_buf.clear();
                 self.read_pos = 0;
@@ -279,10 +278,11 @@ pub(crate) fn write_lenenc_int(out: &mut Vec<u8>, v: u64) {
 }
 
 pub(crate) fn read_lenenc_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let len = read_lenenc_int(data, pos)? as usize;
-    if *pos + len > data.len() {
+    let len = read_lenenc_int(data, pos)?;
+    if len > (data.len() - *pos) as u64 {
         return Err(Error::protocol("truncated MySQL length-encoded bytes"));
     }
+    let len = len as usize;
     let slice = &data[*pos..*pos + len];
     *pos += len;
     Ok(slice)

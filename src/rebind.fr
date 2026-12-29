@@ -90,7 +90,7 @@ pub fn rebind_sql(sql: &str, args: &[Value], target: Dialect) -> Result<(String,
         let b = bytes[i];
 
         // 1. Line comment `-- ... \n`
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        if is_line_comment(bytes, i, target) {
             let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' {
@@ -367,19 +367,23 @@ pub fn rebind_sql(sql: &str, args: &[Value], target: Dialect) -> Result<(String,
     }
 }
 
-/// Lexically splits a `;`-delimited SQL script into individual non-empty
-/// statements, skipping strings, quoted identifiers, dollar-quoted strings, and
-/// comments.
+/// Lexically splits a `;`-delimited SQL script into individual statements, skipping strings,
+/// quoted identifiers, dollar-quoted strings, and comments. Parts with nothing but blanks and
+/// comments are left out: MySQL answers them with an error.
+///
+/// A MySQL `CREATE TRIGGER`, `PROCEDURE`, `FUNCTION` or `EVENT` with a `BEGIN` block has `;`
+/// inside, so it is taken to go on to the end of the script.
 pub(crate) fn split_sql_statements(sql: &str, dialect: Dialect) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut stmts: Vec<String> = Vec::new();
     let mut seg_start: usize = 0;
     let mut i: usize = 0;
+    let mut has_code = false;
 
     while i < len {
         let b = bytes[i];
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        if is_line_comment(bytes, i, dialect) {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -394,6 +398,12 @@ pub(crate) fn split_sql_statements(sql: &str, dialect: Dialect) -> Vec<String> {
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            // MySQL runs what is in `/*! ... */`, MariaDB also `/*M! ... */`.
+            if dialect == Dialect::MySql
+                && (sql[i + 2..].starts_with('!') || sql[i + 2..].starts_with("M!"))
+            {
+                has_code = true;
+            }
             i += 2;
             let mut depth: usize = 1;
             while i < len && depth > 0 {
@@ -413,6 +423,19 @@ pub(crate) fn split_sql_statements(sql: &str, dialect: Dialect) -> Vec<String> {
             }
             continue;
         }
+        if b == b';' {
+            if has_code {
+                if dialect == Dialect::MySql && is_compound_routine(&sql[seg_start..i]) {
+                    break;
+                }
+                stmts.push(sql[seg_start..i].trim().to_string());
+            }
+            i += 1;
+            seg_start = i;
+            has_code = false;
+            continue;
+        }
+        has_code = has_code || !b.is_ascii_whitespace();
         if (b == b'E' || b == b'e')
             && i + 1 < len
             && bytes[i + 1] == b'\''
@@ -467,23 +490,48 @@ pub(crate) fn split_sql_statements(sql: &str, dialect: Dialect) -> Vec<String> {
                 continue;
             }
         }
-        if b == b';' {
-            let trimmed = sql[seg_start..i].trim();
-            if !trimmed.is_empty() {
-                stmts.push(trimmed.to_string());
-            }
-            i += 1;
-            seg_start = i;
-            continue;
-        }
         i += utf8_char_len(b).min(len - i);
     }
 
-    let tail = sql[seg_start..len].trim();
-    if !tail.is_empty() {
-        stmts.push(tail.to_string());
+    if has_code {
+        stmts.push(sql[seg_start..len].trim().to_string());
     }
     stmts
+}
+
+/// Whether `stmt`, cut at its first `;`, is the beginning of a stored routine with a block.
+fn is_compound_routine(stmt: &str) -> bool {
+    let mut words = stmt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .skip_while(|w| w != "CREATE");
+    let kind = words.find(|w| {
+        matches!(
+            w.as_str(),
+            "TRIGGER"
+                | "PROCEDURE"
+                | "FUNCTION"
+                | "EVENT"
+                | "TABLE"
+                | "VIEW"
+                | "INDEX"
+                | "DATABASE"
+                | "SCHEMA"
+                | "USER"
+                | "ROLE"
+        )
+    });
+    kind.is_some_and(|k| matches!(k.as_str(), "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT"))
+        && words.any(|w| w == "BEGIN")
+}
+
+/// `--` starts a comment, in MySQL only with a space or control character after it (`5--1`
+/// is 6 there).
+fn is_line_comment(bytes: &[u8], i: usize, dialect: Dialect) -> bool {
+    bytes[i] == b'-'
+        && bytes.get(i + 1) == Some(&b'-')
+        && (dialect != Dialect::MySql || bytes.get(i + 2).is_none_or(|b| *b <= b' '))
 }
 
 fn is_ident_char(b: u8) -> bool {

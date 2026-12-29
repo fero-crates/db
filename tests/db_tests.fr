@@ -369,6 +369,7 @@ mod pg_mock {
             atomic::{AtomicUsize, Ordering},
         },
         task,
+        time::{Duration, sleep},
     };
 
     use base64::prelude::*;
@@ -749,8 +750,34 @@ mod pg_mock {
                         tx_status = b'T';
                         out_buf.extend_from_slice(command_complete("BEGIN").as_slice());
                     } else if trimmed == "COMMIT" {
+                        let tag = if tx_status == b'E' {
+                            "ROLLBACK"
+                        } else {
+                            "COMMIT"
+                        };
                         tx_status = b'I';
-                        out_buf.extend_from_slice(command_complete("COMMIT").as_slice());
+                        out_buf.extend_from_slice(command_complete(tag).as_slice());
+                    } else if trimmed.starts_with("COPY") {
+                        // CopyInResponse; then the client has to end the copy.
+                        let _ = s.write_all(frame(b'G', &[0, 0, 0]).as_slice()).await;
+                        let (tag, _) = read_fe_msg(&mut s).await?;
+                        assert_eq!(tag, b'f');
+                        out_buf.extend_from_slice(
+                            error_response("57014", "COPY from stdin failed", None).as_slice(),
+                        );
+                    } else if trimmed.contains("CONCURRENTLY") && tx_status == b'T' {
+                        tx_status = b'E';
+                        out_buf.extend_from_slice(
+                            error_response("25001", "cannot run inside a transaction block", None)
+                                .as_slice(),
+                        );
+                    } else if trimmed.starts_with("SELECT echo") {
+                        if trimmed.contains("slow") {
+                            sleep(Duration::from_millis(150)).await;
+                        }
+                        out_buf.extend_from_slice(row_description(&[("echo", 25)]).as_slice());
+                        out_buf.extend_from_slice(data_row(&[Some(sql.as_bytes())]).as_slice());
+                        out_buf.extend_from_slice(command_complete("SELECT 1").as_slice());
                     } else if trimmed == "ROLLBACK" {
                         tx_status = b'I';
                         out_buf.extend_from_slice(command_complete("ROLLBACK").as_slice());
@@ -851,8 +878,25 @@ mod pg_mock {
                         .lock()
                         .unwrap()
                         .push((active_stmt.clone(), active_params.clone()));
-                    if active_stmt.contains("dup_fail") {
+                    if active_stmt.starts_with("COPY") {
+                        let _ = s.write_all(out_buf.as_slice()).await;
+                        out_buf.clear();
+                        let _ = s.write_all(frame(b'G', &[0, 0, 0]).as_slice()).await;
+                        // The Sync sent along is ignored during the copy, one after it counts.
+                        loop {
+                            let (tag, _) = read_fe_msg(&mut s).await?;
+                            if tag == b'f' {
+                                break;
+                            }
+                        }
+                        out_buf.extend_from_slice(
+                            error_response("57014", "COPY from stdin failed", None).as_slice(),
+                        );
+                    } else if active_stmt.contains("dup_fail") {
                         had_error = true;
+                        if tx_status == b'T' {
+                            tx_status = b'E';
+                        }
                         out_buf.extend_from_slice(
                             error_response(
                                 "23505",
@@ -1096,6 +1140,7 @@ mod mysql_mock {
             atomic::{AtomicUsize, Ordering},
         },
         task,
+        time::{Duration, sleep},
     };
 
     use crypto::{Digest, sha1::Sha1, sha2::Sha256};
@@ -1104,6 +1149,8 @@ mod mysql_mock {
     pub(super) enum MySqlAuthMode {
         NativePassword,
         CachingSha2Fast,
+        /// Asks for the password in clear text after the first answer.
+        ClearSwitch,
     }
 
     pub(super) struct MockMySqlState {
@@ -1271,7 +1318,7 @@ mod mysql_mock {
     ) -> Result<(), ()> {
         let scramble = b"abcdefgh123456789012";
         let plugin = match mode {
-            MySqlAuthMode::NativePassword => "mysql_native_password",
+            MySqlAuthMode::NativePassword | MySqlAuthMode::ClearSwitch => "mysql_native_password",
             MySqlAuthMode::CachingSha2Fast => "caching_sha2_password",
         };
         // Build HandshakeV10 (capabilities without CLIENT_SSL so prefer stays plain)
@@ -1313,7 +1360,9 @@ mod mysql_mock {
         let auth_got = &resp[pos..pos + auth_len];
 
         let expected = match mode {
-            MySqlAuthMode::NativePassword => expected_native(password, scramble),
+            MySqlAuthMode::NativePassword | MySqlAuthMode::ClearSwitch => {
+                expected_native(password, scramble)
+            }
             MySqlAuthMode::CachingSha2Fast => expected_caching_sha2(password, scramble),
         };
         if auth_got != expected.as_slice() {
@@ -1327,6 +1376,16 @@ mod mysql_mock {
         }
 
         let mut next_seq = seq.wrapping_add(1);
+        if mode == MySqlAuthMode::ClearSwitch {
+            write_pkt(&mut s, next_seq, b"\xfemysql_clear_password\0").await?;
+            let (seq, pw) = read_pkt(&mut s).await?;
+            state
+                .executed_sqls
+                .lock()
+                .unwrap()
+                .push(format!("password {}", String::from_utf8_lossy(pw.as_slice())));
+            next_seq = seq.wrapping_add(1);
+        }
         if mode == MySqlAuthMode::CachingSha2Fast {
             write_pkt(&mut s, next_seq, &[0x01, 0x03]).await?;
             next_seq = next_seq.wrapping_add(1);
@@ -1392,6 +1451,45 @@ mod mysql_mock {
                             sq = sq.wrapping_add(1);
                         }
                         write_pkt(&mut s, sq, eof_ok_packet(status).as_slice()).await?;
+                    } else if trimmed.starts_with("SELECT echo")
+                        || trimmed.starts_with("SELECT MD5(")
+                        || trimmed.starts_with("SELECT GET_LOCK(")
+                        || trimmed.starts_with("SELECT RELEASE_LOCK(")
+                    {
+                        if trimmed.contains("slow") {
+                            sleep(Duration::from_millis(150)).await;
+                        }
+                        state.executed_sqls.lock().unwrap().push(sql.clone());
+                        let answer = if trimmed.starts_with("SELECT MD5(") {
+                            "00112233445566778899aabbccddeeff"
+                        } else if trimmed.starts_with("SELECT echo") {
+                            trimmed
+                        } else {
+                            "1"
+                        };
+                        let kind = if answer == "1" { 0x08 } else { 0xfd };
+                        let sq = cseq.wrapping_add(1);
+                        write_pkt(&mut s, sq, &[1]).await?;
+                        write_pkt(&mut s, sq.wrapping_add(1), col_def("a", kind, 0).as_slice())
+                            .await?;
+                        let mut row = Vec::new();
+                        write_lenenc(&mut row, answer.as_bytes());
+                        write_pkt(&mut s, sq.wrapping_add(2), row.as_slice()).await?;
+                        write_pkt(&mut s, sq.wrapping_add(3), eof_ok_packet(status).as_slice())
+                            .await?;
+                    } else if trimmed == "SELECT many_columns" {
+                        let mut count = vec![0xfe];
+                        count.extend_from_slice(&u64::MAX.to_le_bytes());
+                        write_pkt(&mut s, cseq.wrapping_add(1), count.as_slice()).await?;
+                    } else if trimmed == "CALL two_results()" {
+                        // SERVER_MORE_RESULTS_EXISTS on the first answer
+                        let first = ok_packet(3, 0, status | 0x0008);
+                        write_pkt(&mut s, cseq.wrapping_add(1), first.as_slice()).await?;
+                        let last = ok_packet(0, 0, status);
+                        write_pkt(&mut s, cseq.wrapping_add(2), last.as_slice()).await?;
+                    } else if trimmed.starts_with("--") && !trimmed.contains('\n') {
+                        let err = err_packet(1065, "42000", "Query was empty");
+                        write_pkt(&mut s, cseq.wrapping_add(1), err.as_slice()).await?;
                     } else {
                         state.executed_sqls.lock().unwrap().push(sql);
                         write_pkt(
@@ -1849,5 +1947,234 @@ async fn test_mysql_param_mismatch_multi_stmt_migrator_standalone_and_debug() {
     assert_eq!(
         bad_mig.run(&pool).await.unwrap_err().kind(),
         ErrorKind::Migration
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_cancelled_query_never_answers_the_next_one() {
+    use std::time::{Duration, timeout};
+
+    use db::{PgPool, PoolOptions};
+
+    let (addr, _state) = pg_mock::start_mock_pg(pg_mock::AuthMode::Md5, "pw").await;
+    let url = format!("postgres://u:pw@{}/db?sslmode=disable", addr);
+    let pool = PgPool::connect_url_with(url.as_str(), PoolOptions::new().max_connections(1))
+        .await
+        .unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    let slow = timeout(
+        Duration::from_millis(30),
+        db::query_scalar::<String>("SELECT echo slow").fetch_one(&mut conn),
+    )
+    .await;
+    assert!(slow.is_err());
+    // The answer of the first query is still to come, so the connection refuses to go on.
+    let next = db::query_scalar::<String>("SELECT echo b")
+        .fetch_one(&mut conn)
+        .await;
+    assert_eq!(next.unwrap_err().kind(), ErrorKind::Protocol);
+    drop(conn);
+    assert_eq!(pool.stats().size, 0);
+
+    let got: String = db::query_scalar("SELECT echo c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(got, "SELECT echo c");
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_commit_of_a_failed_transaction_and_copy() {
+    use db::{PgPool, PoolOptions};
+
+    let (addr, _state) = pg_mock::start_mock_pg(pg_mock::AuthMode::Md5, "pw").await;
+    let url = format!("postgres://u:pw@{}/db?sslmode=disable", addr);
+    let pool = PgPool::connect_url_with(url.as_str(), PoolOptions::new().max_connections(1))
+        .await
+        .unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let _ = db::query("INSERT INTO dup_fail (email) VALUES ($1)")
+        .bind("a")
+        .execute(&mut tx)
+        .await
+        .unwrap_err();
+    let err = tx.commit().await.unwrap_err();
+    assert_eq!(
+        err.database_error().unwrap().code.as_deref(),
+        Some("25P02")
+    );
+
+    // COPY FROM STDIN gives an error, does not wait, and leaves the connection usable.
+    let mut conn = pool.acquire().await.unwrap();
+    let err = db::query("COPY t FROM STDIN").execute(&mut conn).await;
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::Configuration);
+    let err = db::query("COPY t FROM STDIN WHERE a = $1")
+        .bind(1i64)
+        .execute(&mut conn)
+        .await;
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::Configuration);
+    let got: String = db::query_scalar("SELECT echo c")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(got, "SELECT echo c");
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+async fn test_pg_migrator_locks_and_retries_outside_a_transaction() {
+    use db::{Migration, Migrator, PgPool};
+
+    let (addr, state) = pg_mock::start_mock_pg(pg_mock::AuthMode::Md5, "pw").await;
+    let url = format!("postgres://u:pw@{}/db?sslmode=disable", addr);
+    let pool = PgPool::connect(url.as_str()).await.unwrap();
+    let migrator = Migrator::new(
+        vec![
+            Migration::new(1, "init", "CREATE TABLE t (id INT)"),
+            Migration::new(2, "index", "CREATE INDEX CONCURRENTLY i ON t (id)"),
+        ],
+    );
+    assert_eq!(migrator.run(&pool).await.unwrap(), vec![1, 2]);
+    let sqls: Vec<String> = state
+        .executed_sqls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _)| s.clone())
+        .collect();
+    assert!(sqls[0].starts_with("SELECT pg_advisory_lock("));
+    assert!(sqls
+        .iter()
+        .any(|s| s == "CREATE INDEX CONCURRENTLY i ON t (id)"));
+    assert!(sqls
+        .last()
+        .unwrap()
+        .starts_with("SELECT pg_advisory_unlock("));
+
+    // The lock of a transaction ends with it.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(migrator.run(&mut tx).await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+    let log = state.executed_sqls.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|(s, _)| s.starts_with("SELECT pg_advisory_xact_lock(")));
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+async fn test_mysql_cancelled_query_utc_session_and_several_results() {
+    use std::time::{Duration, timeout};
+
+    use db::{MySqlPool, PoolOptions};
+
+    let (addr, state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::NativePassword, "pw").await;
+    let url = format!("mysql://u:pw@{}/db", addr);
+    let pool = MySqlPool::connect_url_with(url.as_str(), PoolOptions::new().max_connections(1))
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        state.executed_sqls.lock().unwrap().first().unwrap(),
+        "SET time_zone = '+00:00'"
+    );
+
+    // The second answer of a CALL is not taken for the answer of the next query.
+    let res = db::query("CALL two_results()")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(res.rows_affected(), 3);
+    let got: String = db::query_scalar("SELECT echo a")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(got, "SELECT echo a");
+
+    let slow = timeout(
+        Duration::from_millis(30),
+        db::query_scalar::<String>("SELECT echo slow").fetch_one(&mut conn),
+    )
+    .await;
+    assert!(slow.is_err());
+    let next = db::query_scalar::<String>("SELECT echo b")
+        .fetch_one(&mut conn)
+        .await;
+    assert_eq!(next.unwrap_err().kind(), ErrorKind::Protocol);
+    drop(conn);
+    assert_eq!(pool.stats().size, 0);
+
+    // A column count that cannot be true is an error, not an allocation.
+    let err = db::query("SELECT many_columns").fetch_all(&pool).await;
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::Protocol);
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+async fn test_mysql_clear_text_password_is_refused_without_tls() {
+    use db::{MySqlConnectOptions, MySqlConnection};
+
+    let (addr, state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::ClearSwitch, "s3cret").await;
+    let opts = MySqlConnectOptions::new()
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .username("u")
+        .password("s3cret");
+    let err = MySqlConnection::connect_with(&opts).await.err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::Authentication);
+    assert!(state.executed_sqls.lock().unwrap().is_empty());
+
+    let opts = opts.allow_cleartext_password(true).utc_session(false);
+    let _conn = MySqlConnection::connect_with(&opts).await.unwrap();
+    let log = state.executed_sqls.lock().unwrap();
+    assert_eq!(log.as_slice(), &["password s3cret\0".to_string()]);
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+async fn test_mysql_migrator_comments_routines_and_lock() {
+    use db::{Migration, Migrator, MySqlPool};
+
+    let (addr, state) =
+        mysql_mock::start_mock_mysql(mysql_mock::MySqlAuthMode::NativePassword, "pw").await;
+    let url = format!("mysql://u:pw@{}/db", addr);
+    let pool = MySqlPool::connect(url.as_str()).await.unwrap();
+    let trigger =
+        "CREATE TRIGGER t1 BEFORE INSERT ON a FOR EACH ROW BEGIN SET @x = 1; SET @y = 2; END";
+    let migrator = Migrator::new(
+        vec![
+            Migration::new(
+                1,
+                "comments",
+                "-- first\nCREATE TABLE a (x INT);\n/* nothing */;\n/*!40101 SET x = 1 */;\n-- end of file\n",
+            ),
+            Migration::new(2, "trigger", trigger),
+            Migration::new(3, "minus", "UPDATE a SET x = 5--1; UPDATE a SET x = 2"),
+        ],
+    );
+    assert_eq!(migrator.run(&pool).await.unwrap(), vec![1, 2, 3]);
+    let log = state.executed_sqls.lock().unwrap();
+    let sqls: Vec<&str> = log
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.contains("_fero_migrations") && !s.starts_with("SET time_zone"))
+        .collect();
+    assert_eq!(
+        sqls.as_slice(),
+        &[
+            "SELECT GET_LOCK('fero_migrate_00112233445566778899aabbccddeeff', 3600)",
+            "-- first\nCREATE TABLE a (x INT)",
+            "/*!40101 SET x = 1 */",
+            trigger,
+            "UPDATE a SET x = 5--1",
+            "UPDATE a SET x = 2",
+            "SELECT RELEASE_LOCK('fero_migrate_00112233445566778899aabbccddeeff')",
+        ]
     );
 }

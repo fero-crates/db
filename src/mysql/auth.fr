@@ -346,6 +346,7 @@ pub(crate) async fn perform_handshake(
         active_plugin.as_str(),
         options.get_password(),
         scramble.as_slice(),
+        stream.is_tls() || options.sends_cleartext_password(),
     )?;
 
     let mut resp = Vec::with_capacity(128);
@@ -409,6 +410,7 @@ pub(crate) async fn perform_handshake(
                     active_plugin.as_str(),
                     options.get_password(),
                     scramble.as_slice(),
+                    stream.is_tls() || options.sends_cleartext_password(),
                 )?;
                 stream.write_packet(reply.as_slice()).await?;
             }
@@ -475,10 +477,19 @@ pub(crate) async fn perform_handshake(
     }
 }
 
-fn compute_plugin_response(plugin: &str, password: &str, scramble: &[u8]) -> Result<Vec<u8>> {
+/// `clear_ok` tells whether the password may be sent as it is.
+fn compute_plugin_response(
+    plugin: &str,
+    password: &str,
+    scramble: &[u8],
+    clear_ok: bool,
+) -> Result<Vec<u8>> {
     match plugin {
         "mysql_native_password" => Ok(mysql_native_password_response(password, scramble)),
         "caching_sha2_password" => Ok(caching_sha2_password_response(password, scramble)),
+        "mysql_clear_password" if !clear_ok => Err(Error::authentication(
+            "the MySQL server asks for the password in clear text (mysql_clear_password) over a connection without TLS; use TLS, or MySqlConnectOptions::allow_cleartext_password",
+        )),
         "mysql_clear_password" => {
             let mut out = password.as_bytes().to_vec();
             out.push(0);

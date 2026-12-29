@@ -100,7 +100,7 @@ pub use pool::{Pool, PoolConn, PoolOptions, PoolStats, Transaction};
 pub use postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolConn, PgTlsMode, PgTransaction};
 pub use query::{
     BoxFuture, ExecuteResult, Executor, Query, QueryAs, QueryBuilder, QueryScalar, Separated,
-    query, query_as, query_scalar,
+    SessionScope, query, query_as, query_scalar,
 };
 pub use rebind::{Dialect, rebind_sql};
 #[cfg(feature = "json")]
@@ -224,8 +224,8 @@ mod tests {
                     MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING, decode_binary_row,
                 },
                 wire::{
-                    BINARY_CHARSET, MySqlColumnDef, read_lenenc_int, write_lenenc_bytes,
-                    write_lenenc_int,
+                    BINARY_CHARSET, MySqlColumnDef, read_lenenc_bytes, read_lenenc_int,
+                    write_lenenc_bytes, write_lenenc_int,
                 },
             },
             value::{Column, Value},
@@ -247,6 +247,15 @@ mod tests {
         }
         let mut fb_pos = 0usize;
         assert!(read_lenenc_int(&[0xfb], &mut fb_pos).is_err());
+
+        // A length beyond the data, also one that would overflow the position
+        for len in [9u64, u64::MAX] {
+            let mut buf = Vec::new();
+            write_lenenc_int(&mut buf, len);
+            buf.push(1);
+            let mut pos = 0usize;
+            assert!(read_lenenc_bytes(buf.as_slice(), &mut pos).is_err());
+        }
 
         // Binary row decode with NULL, BIGINT UNSIGNED, VARCHAR, DATE, DATETIME, BLOB
         let defs = vec![

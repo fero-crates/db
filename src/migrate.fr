@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::{
     error::{Error, Result},
-    query::Executor,
+    query::{Executor, SessionScope},
     rebind::{Dialect, split_sql_statements},
     value::Value,
 };
@@ -41,6 +41,7 @@ impl Migration {
 pub struct Migrator {
     migrations: Vec<Migration>,
     table_name: String,
+    lock: bool,
 }
 
 impl Migrator {
@@ -49,6 +50,7 @@ impl Migrator {
         Migrator {
             migrations,
             table_name: "_fero_migrations".to_string(),
+            lock: true,
         }
     }
 
@@ -59,12 +61,28 @@ impl Migrator {
         self
     }
 
+    /// Sets whether [`Migrator::run`] takes a lock in the database, so that processes started
+    /// together do not apply the same migrations twice (default `true`).
+    ///
+    /// Turn it off for servers or proxies without session locks, such as PgBouncer in
+    /// transaction mode.
+    pub fn with_lock(mut self, lock: bool) -> Migrator {
+        self.lock = lock;
+        self
+    }
+
     /// Runs all pending migrations in ascending version order and returns the
     /// list of newly applied version numbers.
     ///
-    /// Pass a `&mut Transaction` (for transactional DDL databases such as
-    /// PostgreSQL) or `&mut PoolConn` when you want all migrations and version
-    /// inserts to execute on a single session.
+    /// Everything runs on one connection, under a lock that other `Migrator`s for the same
+    /// table wait for. Given a pool, `run` checks out a connection, and PostgreSQL applies each
+    /// migration and records its version in one transaction, except for statements that cannot
+    /// run in one (`CREATE INDEX CONCURRENTLY`). Given a `&mut PoolConn` or
+    /// `&mut Transaction`, transactions are up to the caller. MySQL commits each DDL
+    /// statement by itself, so a migration that fails half-way there has to be repaired by hand.
+    ///
+    /// On MySQL a script is cut at its `;` into statements; a `CREATE TRIGGER`, `PROCEDURE`,
+    /// `FUNCTION` or `EVENT` with a `BEGIN` block goes on to the end of its script.
     pub async fn run<E: Executor>(&self, mut executor: E) -> Result<Vec<i64>> {
         validate_table_name(self.table_name.as_str())?;
 
@@ -91,6 +109,44 @@ impl Migrator {
             }
         }
 
+        let Some(mut conn) = executor.checkout().await? else {
+            let scope = executor.session_scope();
+            return self.run_locked(&mut executor, scope, ordered, false).await;
+        };
+        let res = self
+            .run_locked(&mut &mut conn, SessionScope::Connection, ordered, true)
+            .await;
+        if res.is_err() {
+            // It may still be in a transaction or hold the lock; closing it ends both.
+            conn.mark_dirty();
+        }
+        res
+    }
+
+    async fn run_locked<E: Executor>(
+        &self,
+        executor: &mut E,
+        scope: SessionScope,
+        ordered: Vec<Migration>,
+        own_connection: bool,
+    ) -> Result<Vec<i64>> {
+        if !self.lock || scope == SessionScope::Unknown {
+            return self.apply(executor, ordered, own_connection).await;
+        }
+        let lock = Lock::acquire(executor, self.table_name.as_str(), scope).await?;
+        let res = self.apply(executor, ordered, own_connection).await;
+        let released = lock.release(executor).await;
+        let applied = res?;
+        released?;
+        Ok(applied)
+    }
+
+    async fn apply<E: Executor>(
+        &self,
+        executor: &mut E,
+        ordered: Vec<Migration>,
+        own_connection: bool,
+    ) -> Result<Vec<i64>> {
         let dialect = executor.dialect();
         let create_sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (version BIGINT PRIMARY KEY, description VARCHAR(255) NOT NULL)",
@@ -129,43 +185,140 @@ impl Migrator {
             if applied.contains(&m.version) {
                 continue;
             }
-            if dialect == Dialect::MySql {
-                // MySQL COM_QUERY executes one statement at a time when
-                // CLIENT_MULTI_STATEMENTS is not negotiated.
-                let stmts = split_sql_statements(m.sql.as_str(), dialect);
-                for stmt in stmts.into_iter() {
-                    executor.execute_raw(stmt, Vec::new()).await.map_err(|e| {
-                        Error::migration(
-                            format!(
-                                "migration {} (`{}`) failed: {}",
-                                m.version, m.description, e
-                            ),
-                        )
-                    })?;
+            let record = (
+                insert_sql.clone(),
+                vec![Value::I64(m.version), Value::Text(m.description.clone())],
+            );
+            if own_connection && dialect == Dialect::Postgres {
+                run_script(executor, "BEGIN", dialect).await?;
+                let res = run_script(executor, m.sql.as_str(), dialect).await;
+                let in_tx = !res.as_ref().is_err_and(needs_no_transaction);
+                if in_tx {
+                    res.map_err(|e| failed(m, e))?;
+                    executor.execute_raw(record.0, record.1).await?;
+                    run_script(executor, "COMMIT", dialect).await?;
+                    newly_applied.push(m.version);
+                    continue;
                 }
-            } else {
-                executor
-                    .execute_raw(m.sql.clone(), Vec::new())
-                    .await
-                    .map_err(|e| {
-                        Error::migration(
-                            format!(
-                            "migration {} (`{}`) failed: {}",
-                            m.version, m.description, e
-                        ),
-                        )
-                    })?;
+                run_script(executor, "ROLLBACK", dialect).await?;
             }
-            executor
-                .execute_raw(
-                    insert_sql.clone(),
-                    vec![Value::I64(m.version), Value::Text(m.description.clone())],
-                )
-                .await?;
+            run_script(executor, m.sql.as_str(), dialect)
+                .await
+                .map_err(|e| failed(m, e))?;
+            executor.execute_raw(record.0, record.1).await?;
             newly_applied.push(m.version);
         }
         Ok(newly_applied)
     }
+}
+
+/// The lock that keeps other migrators of the same table waiting.
+enum Lock {
+    /// Ends by itself with the transaction.
+    Transaction,
+    Postgres(i64),
+    MySql(String),
+}
+
+impl Lock {
+    async fn acquire<E: Executor>(
+        executor: &mut E,
+        table_name: &str,
+        scope: SessionScope,
+    ) -> Result<Lock> {
+        match executor.dialect() {
+            Dialect::Postgres => {
+                let key = lock_key(table_name);
+                let (func, lock) = if scope == SessionScope::Transaction {
+                    ("pg_advisory_xact_lock", Lock::Transaction)
+                } else {
+                    ("pg_advisory_lock", Lock::Postgres(key))
+                };
+                let sql = format!("SELECT {}({})", func, key);
+                executor.execute_raw(sql, Vec::new()).await?;
+                Ok(lock)
+            }
+            Dialect::MySql => {
+                // These locks are for the whole server, so the database is part of the name. It
+                // is asked for once, since a migration may change it with `USE`.
+                let sql = format!(
+                    "SELECT MD5(CONCAT(COALESCE(DATABASE(), ''), '.{}'))",
+                    table_name
+                );
+                let rows = executor.fetch_all_raw(sql, Vec::new()).await?;
+                let hash: String = match rows.first() {
+                    Some(row) => row.try_get(0usize)?,
+                    None => return Err(Error::migration("the server gave no lock name")),
+                };
+                if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::migration("the server gave a bad lock name"));
+                }
+                let name = format!("fero_migrate_{}", hash);
+                let sql = format!("SELECT GET_LOCK('{}', {})", name, LOCK_WAIT_SECS);
+                let rows = executor.fetch_all_raw(sql, Vec::new()).await?;
+                let got: Option<i64> = match rows.first() {
+                    Some(row) => row.try_get(0usize)?,
+                    None => None,
+                };
+                if got != Some(1) {
+                    return Err(Error::migration(
+                        "could not get the migration lock: another process holds it",
+                    ));
+                }
+                Ok(Lock::MySql(name))
+            }
+        }
+    }
+
+    async fn release<E: Executor>(self, executor: &mut E) -> Result<()> {
+        let sql = match self {
+            Lock::Transaction => return Ok(()),
+            Lock::Postgres(key) => format!("SELECT pg_advisory_unlock({})", key),
+            Lock::MySql(name) => format!("SELECT RELEASE_LOCK('{}')", name),
+        };
+        let _ = executor.fetch_all_raw(sql, Vec::new()).await?;
+        Ok(())
+    }
+}
+
+/// How long MySQL waits for another migrator.
+const LOCK_WAIT_SECS: u32 = 3600;
+
+/// The number of the advisory lock (FNV-1a); such locks belong to one database.
+fn lock_key(table_name: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in "fero-migrations:".bytes().chain(table_name.bytes()) {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
+async fn run_script<E: Executor>(executor: &mut E, sql: &str, dialect: Dialect) -> Result<()> {
+    if dialect != Dialect::MySql {
+        executor.execute_raw(sql.to_string(), Vec::new()).await?;
+        return Ok(());
+    }
+    // MySQL COM_QUERY executes one statement at a time when
+    // CLIENT_MULTI_STATEMENTS is not negotiated.
+    for stmt in split_sql_statements(sql, dialect) {
+        executor.execute_raw(stmt, Vec::new()).await?;
+    }
+    Ok(())
+}
+
+/// PostgreSQL's answer to statements that cannot run inside a transaction block.
+fn needs_no_transaction(e: &Error) -> bool {
+    e.database_error()
+        .is_some_and(|d| d.code.as_deref() == Some("25001"))
+}
+
+fn failed(m: &Migration, e: Error) -> Error {
+    Error::migration(
+        format!(
+        "migration {} (`{}`) failed: {}",
+        m.version, m.description, e
+    ),
+    )
 }
 
 fn validate_table_name(name: &str) -> Result<()> {

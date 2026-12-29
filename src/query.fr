@@ -5,6 +5,7 @@ use std::{future::Future, marker::PhantomData, pin::Pin};
 
 use crate::{
     error::{Error, Result},
+    pool::PoolConn,
     rebind::{Dialect, rebind_sql},
     value::{FromRow, FromValue, IntoValue, Row, Value},
 };
@@ -50,6 +51,17 @@ impl ExecuteResult {
     }
 }
 
+/// What the calls of an [`Executor`] share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionScope {
+    /// Nothing is known; each call may go to another connection.
+    Unknown,
+    /// All calls go to one connection.
+    Connection,
+    /// All calls are part of one transaction.
+    Transaction,
+}
+
 /// Anything capable of executing SQL statements and queries (a connection pool,
 /// a checked-out connection, or an active transaction).
 pub trait Executor {
@@ -64,6 +76,17 @@ pub trait Executor {
     /// `AnyPool` and `AnyTransaction` return `true`.
     fn auto_rebind(&self) -> bool {
         false
+    }
+
+    /// Tells whether locks and session variables hold from one call to the next.
+    fn session_scope(&self) -> SessionScope {
+        SessionScope::Unknown
+    }
+
+    /// Checks out one connection for work that has to stay on it. `None`, the default, is for
+    /// executors that are not pools.
+    fn checkout<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<PoolConn>>> {
+        box_future(async move { Ok(None) })
     }
 
     /// Executes a SQL statement with bound parameters and returns affected row

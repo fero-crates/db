@@ -16,19 +16,19 @@ use tls::TlsConnector;
 use url::{Url, percent_encoding::percent_decode_str};
 
 use crate::{
-    error::{Error, Result},
+    error::{DatabaseError, Error, Result},
     pool::{ConnOpener, Pool, PoolConn, PoolConnection, PoolOptions, PoolStats, Transaction},
     postgres::{
         auth::handle_auth,
         types::{decode_pg_value, encode_pg_param, oid_type_name},
         wire::{
-            PgColumnDesc, PgStream, encode_bind, encode_close, encode_describe, encode_execute,
-            encode_parse, encode_simple_query, encode_ssl_request, encode_startup, encode_sync,
-            encode_terminate, parse_command_complete_rows, parse_data_row, parse_error_response,
-            parse_row_description,
+            PgColumnDesc, PgStream, encode_bind, encode_close, encode_copy_fail, encode_describe,
+            encode_execute, encode_parse, encode_simple_query, encode_ssl_request, encode_startup,
+            encode_sync, encode_terminate, parse_command_complete_rows, parse_data_row,
+            parse_error_response, parse_row_description,
         },
     },
-    query::{BoxFuture, ExecuteResult, Executor, box_future},
+    query::{BoxFuture, ExecuteResult, Executor, SessionScope, box_future},
     rebind::Dialect,
     value::{Column, Row, Value},
 };
@@ -253,6 +253,10 @@ fn strip_ipv6_brackets(host: &str) -> &str {
     }
 }
 
+fn unexpected_message(tag: u8) -> Error {
+    Error::protocol(format!("unexpected PostgreSQL message '{}'", tag as char))
+}
+
 fn format_tcp_addr(host: &str, port: u16) -> String {
     let bare = strip_ipv6_brackets(host);
     if bare.contains(':') {
@@ -382,11 +386,39 @@ impl PgConnection {
         self.stream.flush().await
     }
 
+    /// Marks the connection dirty before any wire I/O; the answer read to its end cleans it.
+    ///
+    /// A connection still dirty has the unread answer of a query that was cancelled, which
+    /// would be taken for the answer of the next one.
+    fn start_command(&mut self) -> Result<()> {
+        if self.dirty {
+            return Err(Error::protocol(
+                "an earlier query on this PostgreSQL connection was cancelled or failed before its answer was read; use another connection",
+            ));
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Answers a message about COPY data, which this driver does not transfer. Returns the
+    /// error for the caller; `extended` tells that the server waits for a `Sync` afterwards.
+    async fn refuse_copy(&mut self, tag: u8, extended: bool) -> Result<Error> {
+        if tag == b'G' {
+            let mut msg = encode_copy_fail("COPY FROM STDIN is not supported by this client")?;
+            if extended {
+                msg.extend_from_slice(&encode_sync());
+            }
+            self.stream.write_all(msg.as_slice()).await?;
+            self.stream.flush().await?;
+        }
+        Ok(Error::configuration(
+            "COPY FROM STDIN and COPY TO STDOUT are not supported",
+        ))
+    }
+
     async fn run_simple(&mut self, sql: &str) -> Result<(Vec<Row>, u64)> {
         let msg = encode_simple_query(sql)?;
-        // Mark dirty before any wire I/O so future cancellation mid-flight never
-        // returns a half-read stream to the pool.
-        self.dirty = true;
+        self.start_command()?;
         self.stream.write_all(msg.as_slice()).await?;
         self.stream.flush().await?;
 
@@ -442,7 +474,12 @@ impl PgConnection {
                     }
                     return Ok((rows, rows_affected));
                 }
-                _ => {}
+                b'G' | b'H' => {
+                    let err = self.refuse_copy(tag, false).await?;
+                    pending_err.get_or_insert(err);
+                }
+                b'd' | b'c' => {}
+                other => return Err(unexpected_message(other)),
             }
         }
     }
@@ -499,8 +536,7 @@ impl PgConnection {
         wire_buf.extend_from_slice(encode_execute("", 0)?.as_slice());
         wire_buf.extend_from_slice(&encode_sync());
 
-        // Mark dirty before any wire I/O so mid-flight cancellation discards the conn.
-        self.dirty = true;
+        self.start_command()?;
         self.stream.write_all(wire_buf.as_slice()).await?;
         self.stream.flush().await?;
 
@@ -586,7 +622,12 @@ impl PgConnection {
                     }
                     return Ok((rows, rows_affected));
                 }
-                _ => {}
+                b'G' | b'H' => {
+                    let err = self.refuse_copy(tag, true).await?;
+                    pending_err.get_or_insert(err);
+                }
+                b'd' | b'c' => {}
+                other => return Err(unexpected_message(other)),
             }
         }
     }
@@ -595,6 +636,10 @@ impl PgConnection {
 impl<'c> Executor for &'c mut PgConnection {
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    fn session_scope(&self) -> SessionScope {
+        SessionScope::Connection
     }
 
     fn execute_raw<'a>(
@@ -680,7 +725,19 @@ impl PoolConnection for PgConnection {
 
     fn commit<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
         box_future(async move {
+            // PostgreSQL answers COMMIT in a failed transaction with a rollback and no error.
+            let failed = self.tx_status == b'E';
             let _ = self.run_simple("COMMIT").await?;
+            if failed {
+                return Err(Error::database(DatabaseError {
+                    code: Some("25P02".to_string()),
+                    message:
+                        "the transaction was rolled back because an earlier statement in it failed"
+                            .to_string(),
+                    detail: None,
+                    constraint: None,
+                }));
+            }
             Ok(())
         })
     }
@@ -773,6 +830,11 @@ impl PgPool {
 impl<'p> Executor for &'p PgPool {
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    fn checkout<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<PoolConn>>> {
+        let pool = self.inner.clone();
+        box_future(async move { pool.acquire().await.map(Some) })
     }
 
     fn execute_raw<'a>(
