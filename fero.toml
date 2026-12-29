@@ -1,6 +1,6 @@
 [package]
 name = "db"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Fero async SQL database client, connection pool, query builder, and drivers for PostgreSQL and MySQL"
 license = "MIT"
 repository = "https://github.com/fero-crates/db"
@@ -9,14 +9,14 @@ categories = ["database", "asynchronous", "network-programming"]
 keywords = ["database", "sql", "postgres", "mysql", "async"]
 
 [dependencies]
-url = "0.2.0"
-tls = { version = "0.2.0", optional = true }
-crypto = { version = "0.2.0", optional = true }
-base64 = { version = "0.2.0", optional = true }
-rand = { version = "0.1.5", optional = true }
-chrono = { version = "0.2.0", optional = true }
-json = { version = "0.1.7", optional = true }
-serde = { version = "0.1.6", optional = true }
+url = "0.2.2"
+tls = { version = "0.2.2", optional = true }
+crypto = { version = "0.2.3", optional = true }
+base64 = { version = "0.2.1", optional = true }
+rand = { version = "0.1.7", optional = true }
+chrono = { version = "0.2.2", optional = true }
+json = { version = "0.1.10", optional = true }
+serde = { version = "0.1.8", optional = true }
 
 [features]
 default = []
